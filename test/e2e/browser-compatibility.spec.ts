@@ -134,6 +134,8 @@ test('a missing entry shows bounded startup feedback and recovers when entry arr
     page.getByRole('link', { name: 'Download MP3', exact: true }),
   ).toBeVisible()
   expect((await actions.boundingBox())!.height).toBe(before!.height)
+  // Nuxt yields to the browser on a timer before hydrating.
+  await page.clock.resume()
   release()
   await ready(page)
   await expect(page.locator('.player-startup-failure')).toHaveCount(0)
