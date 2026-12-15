@@ -29,10 +29,20 @@ test('Android copy actions avoid duplicate success popups and keep visible error
     '.rss-link',
     '[role="menuitem"]',
   ]) {
-    if (selector === '[role="menuitem"]')
-      await page
-        .getByRole('slider', { name: 'Playback position' })
-        .press('Shift+F10')
+    if (selector === '[role="menuitem"]') {
+      const slider = page.getByRole('slider', {
+        name: 'Playback position',
+      })
+      await expect(slider).toBeEnabled()
+      await expect(slider).toHaveAttribute('aria-haspopup', 'menu')
+      await slider.scrollIntoViewIfNeeded()
+      await slider.focus()
+      await expect(slider).toBeFocused()
+      await slider.press('Shift+F10')
+      await expect(
+        page.getByRole('menuitem', { name: 'Copy timestamp link' }),
+      ).toBeFocused()
+    }
     await page.evaluate(() => {
       delete document.documentElement.dataset.copied
     })
