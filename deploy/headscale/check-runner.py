@@ -93,8 +93,10 @@ Subsystem sftp internal-sftp
         docker('network', 'create', NAME)
         control = NAME + '-control'
         containers.append(control)
+        # On a cold runner, create also pulls the pinned Headscale image.
         docker('create', '--name', control, '--network', NAME, '--network-alias', 'control',
-               '--tmpfs', '/var/lib/headscale', '--tmpfs', '/var/run/headscale', SERVER, 'serve')
+               '--tmpfs', '/var/lib/headscale', '--tmpfs', '/var/run/headscale', SERVER, 'serve',
+               timeout=300)
         docker('cp', str(config) + '/.', control + ':/etc/headscale')
         docker('start', control)
         for _ in range(60):
