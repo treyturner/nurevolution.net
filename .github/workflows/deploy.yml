@@ -1,4 +1,5 @@
 name: Deploy verified release
+run-name: Deploy Verify ${{ github.event.workflow_run.id || inputs.verify_run_id }}/${{ github.event.workflow_run.run_attempt || 'manual' }} at ${{ github.event.workflow_run.head_sha || inputs.source_commit }}
 
 on:
   workflow_run:
