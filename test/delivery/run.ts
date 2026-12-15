@@ -74,7 +74,7 @@ try {
     appImage,
     '.',
   ])
-  await docker([
+  const caddyBuild = [
     'build',
     '--provenance=false',
     '-f',
@@ -84,7 +84,23 @@ try {
     '-t',
     caddyImage,
     'deploy',
-  ])
+  ]
+  try {
+    await docker(caddyBuild)
+  } catch (error) {
+    if (
+      !(error instanceof Error) ||
+      !('stderr' in error) ||
+      typeof error.stderr !== 'string' ||
+      !/proxy\.golang\.org[^\n]*stream error:[^\n]*INTERNAL_ERROR/.test(
+        error.stderr,
+      )
+    ) {
+      throw error
+    }
+    console.warn('Go module proxy reset the stream. Retrying the Caddy build.')
+    await docker(caddyBuild)
+  }
   const compose = JSON.parse(
     await execute(
       'docker',
