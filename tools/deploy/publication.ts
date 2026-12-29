@@ -2,6 +2,8 @@ import * as fs from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { fileReader, listFiles } from '../content/files.ts'
 import { readCatalog } from '../../server/content/repository.ts'
+import { publicFeedArchive } from '../../server/content/feed.ts'
+import { assertPodcastFeed } from '../content/feed/assert.ts'
 import { validatePlayback } from '../../server/playback/index.ts'
 import { createManifest, serialize, sha256 } from './manifest.ts'
 import {
@@ -27,13 +29,10 @@ export function publicationProbe(record: DeploymentRecord) {
     const list = (await (await get('/api/episodes')).json()).episodes;
     if (list.length !== expected.length) throw new Error('Publication list mismatch');
     const feed = await (await get('/feed/podcast')).text();
-    const xml = s => s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'",'&apos;');
-    if ((feed.match(/<item>/g) || []).length !== expected.length) throw new Error('Publication feed mismatch');
     for (const e of expected) {
       if (!list.some(x => x.slug === e.slug)) throw new Error('Missing published episode');
       const d = await (await get('/api/episodes/' + e.slug)).json();
       if (d.guid !== e.guid || d.guidIsPermalink !== e.guidIsPermalink || d.audio.url !== e.enclosure || d.audio.byteLength !== e.byteLength || d.audio.mediaType !== e.mediaType) throw new Error('Subscriber identity mismatch');
-      if (!feed.includes(xml(e.guid)) || !feed.includes(xml(e.enclosure))) throw new Error('Missing feed identity');
       await (await get('/episodes/' + e.slug)).arrayBuffer();
       await (await get(d.artworkThumbnailUrl)).arrayBuffer();
       if (d.tracks.some(t => t.startTime !== null)) await (await get('/chapters/' + e.slug + '.json')).json();
@@ -45,7 +44,26 @@ export function publicationProbe(record: DeploymentRecord) {
         )
         .map((f) => '/' + f.path.slice(7)) ?? [],
     )}) await (await get(path)).arrayBuffer();
+    process.stdout.write(feed);
   `
+}
+
+export async function publicationArchive(
+  root: string,
+  record: DeploymentRecord,
+) {
+  const { catalog } = await readCatalog(fileReader(resolve(root, 'content')))
+  return publicFeedArchive(catalog, Date.parse(effectiveManifest(record).asOf))
+}
+
+export async function assertPublicationFeed(
+  root: string,
+  record: DeploymentRecord,
+  xml: string,
+) {
+  const archive = await publicationArchive(root, record)
+  assertPodcastFeed(xml, archive)
+  return archive
 }
 
 /** Copied into the tested image, then extracted by digest on the host. */

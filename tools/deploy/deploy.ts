@@ -28,6 +28,7 @@ export async function atomicWrite(
 ) {
   const temp = path + '.pending'
   const file = await fs.open(temp, 'wx', 0o600)
+  let renamed = false
   try {
     try {
       await file.writeFile(bytes)
@@ -38,11 +39,14 @@ export async function atomicWrite(
       await file.close()
     }
     await fs.rename(temp, path)
+    renamed = true
     await syncDirectory(dirname(path))
   } finally {
-    await removeFile(temp)
+    if (!renamed) await removeFile(temp)
   }
 }
+
+export class RecoveryRequired extends Error {}
 
 export async function withLock<T>(path: string, operation: () => Promise<T>) {
   try {
@@ -52,25 +56,60 @@ export async function withLock<T>(path: string, operation: () => Promise<T>) {
       `Deployment lock unavailable: ${path}; inspect interrupted operations before removing it`,
     )
   }
+  let retain = false
   try {
     await syncDirectory(dirname(path))
     return await operation()
+  } catch (error) {
+    retain = error instanceof RecoveryRequired
+    throw error
   } finally {
-    await fs.rmdir(path)
-    await syncDirectory(dirname(path))
+    if (!retain) {
+      await fs.rmdir(path)
+      await syncDirectory(dirname(path))
+    }
   }
 }
 
 export interface DeploymentDriver {
   preflight(): Promise<void>
   prepare(): Promise<void>
+  prepareRecovery?(
+    original: DeploymentRecord,
+    fallback: DeploymentRecord,
+  ): Promise<void>
   prepareFallback?(record: DeploymentRecord): Promise<void>
+  checkMemory?(records: DeploymentRecord[]): Promise<void>
+  startWindow?(kind: 'candidate' | 'recovery'): void
   stop(): Promise<void>
   start(record: DeploymentRecord): Promise<void>
   ready(record: DeploymentRecord): Promise<void>
-  activate(record: DeploymentRecord): Promise<void>
+  activate(beforeStart?: boolean): Promise<void>
   accept(record: DeploymentRecord): Promise<void>
   restoreEdge(record?: DeploymentRecord): Promise<void>
+}
+
+export function equivalentPublication(
+  left: DeploymentRecord,
+  right: DeploymentRecord,
+) {
+  const inventory = (record: DeploymentRecord) => {
+    const publication = publicationRelease(record).configuration.publication
+    if (!publication || publication.version !== 1) return undefined
+    return [...publication.files].sort((a, b) => a.path.localeCompare(b.path))
+  }
+  const a = inventory(left),
+    b = inventory(right)
+  const content = (record: DeploymentRecord) => {
+    const { schemaVersion, episodes, assets } = effectiveManifest(record)
+    return { schemaVersion, episodes, assets }
+  }
+  return (
+    !!a &&
+    !!b &&
+    serialize(a) === serialize(b) &&
+    serialize(content(left)) === serialize(content(right))
+  )
 }
 
 export function reconcileFallback(
@@ -83,7 +122,9 @@ export function reconcileFallback(
     effectiveManifest(candidate),
   )
   const fallback =
-    candidate.configuration.publication && previous.configuration.publication
+    candidate.configuration.publication &&
+    previous.configuration.publication &&
+    !equivalentPublication(candidate, previous)
       ? { ...previous, publication: publicationRelease(candidate) }
       : previous
   assertRollbackCompatible(
@@ -98,76 +139,132 @@ export async function deployRelease(
   candidate: DeploymentRecord,
   previous: DeploymentRecord | undefined,
   driver: DeploymentDriver,
+  context: {
+    signal?: AbortSignal
+    recovery?: unknown
+    routesBeforeStart?: boolean
+  } = {},
 ) {
   const fallback = reconcileFallback(candidate, previous)
+  const changedPublication = !!fallback && fallback !== previous
   await driver.preflight()
+  if (changedPublication && !driver.prepareFallback)
+    throw new Error('Publication fallback must be verified before activation')
   await driver.prepare()
-  if (fallback?.publication) {
-    if (!driver.prepareFallback)
-      throw new Error('Publication fallback must be verified before activation')
-    await driver.prepareFallback(fallback)
+  if (previous && fallback) await driver.prepareRecovery?.(previous, fallback)
+  context.signal?.throwIfAborted()
+
+  const path = resolve(directory, 'pending.json')
+  const oldHistory = await fs
+    .readFile(resolve(directory, 'previous.json'), 'utf8')
+    .catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return null
+      throw error
+    })
+  const intent = {
+    candidate,
+    original: previous ?? null,
+    previous: fallback ?? null,
+    history: oldHistory === null ? null : JSON.parse(oldHistory),
+    recovery: context.recovery,
   }
-  previous = fallback
-  // Durable intent precedes every disruptive operation. A process crash leaves
-  // the lock and this journal for explicit recovery, never a guessed success.
-  await atomicWrite(
-    resolve(directory, 'pending.json'),
-    serialize({ candidate, previous: previous ?? null }),
-  )
-  let outcome: 'deployed' | 'restored' | 'undeployed' | 'recovery-failed' =
-    'undeployed'
-  let completed = false
-  try {
-    await driver.stop()
-    await driver.start(candidate)
-    await driver.ready(candidate)
-    await driver.activate(candidate)
-    await driver.accept(candidate)
-    await atomicWrite(resolve(directory, 'current.json'), serialize(candidate))
-    if (previous)
-      await atomicWrite(
-        resolve(directory, 'previous.json'),
-        serialize(previous),
-      )
-    outcome = 'deployed'
-    completed = true
-    return candidate
-  } catch (error) {
+  const persist = async (
+    phase: 'prepared' | 'publication-authorized' | 'accepted',
+  ) => {
     try {
-      await driver.stop()
-      if (previous) {
-        await driver.start(previous)
-        await driver.ready(previous)
-      }
-      await driver.restoreEdge(previous)
-      if (previous) {
-        await driver.accept(previous)
-        await atomicWrite(
-          resolve(directory, 'current.json'),
-          serialize(previous),
-        )
-        outcome = 'restored'
-      } else await removeFile(resolve(directory, 'current.json'))
-      completed = true
-    } catch (recovery) {
-      outcome = 'recovery-failed'
-      throw new AggregateError(
-        [error, recovery],
-        `Deployment and recovery failed; use pending.json. Candidate ${candidate.release.imageDigest}; previous ${previous?.release.imageDigest ?? 'none'}`,
-        { cause: recovery },
+      await atomicWrite(path, serialize({ ...intent, phase }))
+    } catch (cause) {
+      throw new RecoveryRequired(
+        `Cannot confirm deployment journal phase ${phase}`,
+        { cause },
       )
     }
-    throw new Error(`Deployment failed; ${outcome}`, { cause: error })
-  } finally {
+  }
+  await persist('prepared')
+  let restore = previous
+  let failure: unknown
+  let outcome: 'deployed' | 'restored' | 'undeployed' = 'deployed'
+  try {
+    context.signal?.throwIfAborted()
+    await driver.stop()
+    context.signal?.throwIfAborted()
+    const promotionProfiles = fallback ? [candidate, fallback] : [candidate]
+    if (changedPublication) {
+      await driver.checkMemory?.(promotionProfiles)
+      await driver.prepareFallback!(fallback)
+      context.signal?.throwIfAborted()
+      await persist('publication-authorized')
+      restore = fallback
+    }
+    driver.startWindow?.('candidate')
+    const activateFirst = changedPublication || context.routesBeforeStart
+    if (activateFirst) await driver.activate(true)
+    await driver.checkMemory?.(promotionProfiles)
+    context.signal?.throwIfAborted()
+    await driver.start(candidate)
+    context.signal?.throwIfAborted()
+    await driver.ready(candidate)
+    context.signal?.throwIfAborted()
+    if (!activateFirst) await driver.activate()
+    await driver.accept(candidate)
+    context.signal?.throwIfAborted()
+    await persist('accepted')
+  } catch (error) {
+    if (error instanceof RecoveryRequired) throw error
+    failure = error
+    driver.startWindow?.('recovery')
+    try {
+      await driver.stop()
+      await driver.restoreEdge(restore)
+      if (restore) {
+        await driver.checkMemory?.([restore])
+        await driver.start(restore)
+        await driver.ready(restore)
+        await driver.accept(restore)
+      }
+      outcome = restore ? 'restored' : 'undeployed'
+    } catch (recovery) {
+      throw new RecoveryRequired(
+        'Deployment and recovery failed; use pending.json',
+        {
+          cause: new AggregateError(
+            [error, recovery],
+            recovery instanceof Error ? recovery.message : String(recovery),
+          ),
+        },
+      )
+    }
+  }
+
+  try {
+    const current = outcome === 'deployed' ? candidate : restore
+    if (current)
+      await atomicWrite(resolve(directory, 'current.json'), serialize(current))
+    else await removeFile(resolve(directory, 'current.json'))
+    if (outcome === 'deployed' && fallback)
+      await atomicWrite(
+        resolve(directory, 'previous.json'),
+        serialize(fallback),
+      )
     await atomicWrite(
       resolve(directory, 'last-attempt.json'),
       serialize({
         outcome,
         candidate: candidate.release.imageDigest,
-        previous: previous?.release.imageDigest ?? null,
+        previous:
+          (outcome === 'deployed' ? fallback : restore)?.release.imageDigest ??
+          null,
         at: new Date().toISOString(),
       }),
     )
-    if (completed) await removeFile(resolve(directory, 'pending.json'))
+    await removeFile(path)
+  } catch (cause) {
+    throw new RecoveryRequired(
+      'Cannot confirm deployment outcome records or journal removal',
+      { cause },
+    )
   }
+  if (outcome !== 'deployed')
+    throw new Error(`Deployment failed; ${outcome}`, { cause: failure })
+  return candidate
 }

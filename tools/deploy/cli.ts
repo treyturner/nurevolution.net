@@ -5,7 +5,7 @@ import { isMain, runCli } from '../content/cli.ts'
 import { validateManifest, serialize } from './manifest.ts'
 import { stageAssets, checkAssets } from './stage-assets.ts'
 import { scanSources, checkMediaHttp } from './check-media.ts'
-import { deployOnHost, execute } from './host.ts'
+import { deployOnHost, execute, rollbackOffline } from './host.ts'
 import {
   readRelease,
   assertTrustedRun,
@@ -15,6 +15,21 @@ import {
 import { publishImages } from './publish.ts'
 import { backup } from './backup.ts'
 import { profileSchema } from './render-config.ts'
+
+async function withDeploymentSignals<T>(
+  operation: (signal: AbortSignal) => Promise<T>,
+) {
+  const controller = new AbortController()
+  const signals = ['SIGHUP', 'SIGINT', 'SIGTERM'] as const
+  const cancel = (signal: NodeJS.Signals) =>
+    controller.abort(new Error('Deployment interrupted by ' + signal))
+  for (const signal of signals) process.on(signal, cancel)
+  try {
+    return await operation(controller.signal)
+  } finally {
+    for (const signal of signals) process.off(signal, cancel)
+  }
+}
 
 export async function deploymentCli(
   args: string[],
@@ -34,6 +49,7 @@ export async function deploymentCli(
       decode: { type: 'boolean' },
       full: { type: 'boolean' },
       bundle: { type: 'string' },
+      'tool-bundle': { type: 'string' },
       root: { type: 'string' },
       'edge-directory': { type: 'string' },
       'edge-container': { type: 'string' },
@@ -48,7 +64,7 @@ export async function deploymentCli(
   }
   if (positionals.length !== 1)
     throw new Error(
-      'Expected one command: stage, check-assets, scan, audit-http, verify-release, deploy, rollback',
+      'Expected one command: stage, check-assets, scan, audit-http, verify-release, deploy, rollback, rollback-offline',
     )
   const command = positionals[0]
   if (command === 'backup') {
@@ -67,11 +83,38 @@ export async function deploymentCli(
   } else if (command === 'deploy') {
     print(
       serialize(
-        await deployOnHost(get('bundle'), {
-          root: get('root'),
-          edgeDirectory: get('edge-directory'),
-          edgeContainer: get('edge-container'),
-        }),
+        await withDeploymentSignals((signal) =>
+          deployOnHost(
+            get('bundle'),
+            {
+              root: get('root'),
+              edgeDirectory: get('edge-directory'),
+              edgeContainer: get('edge-container'),
+            },
+            undefined,
+            undefined,
+            undefined,
+            { signal },
+          ),
+        ),
+      ),
+    )
+  } else if (command === 'rollback-offline') {
+    print(
+      serialize(
+        await withDeploymentSignals((signal) =>
+          rollbackOffline(
+            {
+              root: get('root'),
+              edgeDirectory: get('edge-directory'),
+              edgeContainer: get('edge-container'),
+            },
+            get('tool-bundle'),
+            undefined,
+            undefined,
+            signal,
+          ),
+        ),
       ),
     )
   } else if (command === 'rollback') {
@@ -100,16 +143,19 @@ export async function deploymentCli(
         )
       print(
         serialize(
-          await deployOnHost(
-            bundle,
-            {
-              root,
-              edgeDirectory: get('edge-directory'),
-              edgeContainer: get('edge-container'),
-            },
-            undefined,
-            undefined,
-            previous.publication,
+          await withDeploymentSignals((signal) =>
+            deployOnHost(
+              bundle,
+              {
+                root,
+                edgeDirectory: get('edge-directory'),
+                edgeContainer: get('edge-container'),
+              },
+              undefined,
+              undefined,
+              previous.publication,
+              { signal },
+            ),
           ),
         ),
       )

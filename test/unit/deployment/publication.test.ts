@@ -87,7 +87,7 @@ it('publishes an added episode while retaining older code with the current catal
   expect(d.prepareFallback).toHaveBeenCalledWith(fallback)
   expect(
     vi.mocked(d.prepareFallback!).mock.invocationCallOrder[0],
-  ).toBeLessThan(vi.mocked(d.stop).mock.invocationCallOrder[0]!)
+  ).toBeGreaterThan(vi.mocked(d.stop).mock.invocationCallOrder[0]!)
   // Explicit code rollback keeps the most recently published subscriber set.
   await deployRelease(root, fallback, candidate, d)
   expect(
@@ -118,7 +118,7 @@ it('recovers a failed publication with older code and the new catalog, including
   ).toBe('restored')
 })
 
-it('stops before interruption when the reconciled fallback cannot be verified', async () => {
+it('restores the original after an isolated probe fails and refuses a missing verifier before stop', async () => {
   const { candidate, previous } = records()
   const root = await directory(),
     d = driver()
@@ -126,9 +126,10 @@ it('stops before interruption when the reconciled fallback cannot be verified', 
     new Error('missing artwork'),
   )
   await expect(deployRelease(root, candidate, previous, d)).rejects.toThrow(
-    'missing artwork',
+    'restored',
   )
-  expect(d.stop).not.toHaveBeenCalled()
+  expect(d.start).toHaveBeenCalledWith(previous)
+  vi.mocked(d.stop).mockClear()
   await expect(fs.stat(resolve(root, 'pending.json'))).rejects.toThrow()
   delete d.prepareFallback
   await expect(deployRelease(root, candidate, previous, d)).rejects.toThrow(
@@ -191,4 +192,93 @@ it('verifies exact snapshot bytes, coverage, catalog identity, and playback befo
   await expect(verifyPublication(snapshot, publication)).rejects.toThrow(
     'Unsupported',
   )
+})
+
+it('rejects malformed RSS and enclosures paired with the wrong item', async () => {
+  const root = await directory()
+  await fs.writeFile(resolve(root, 'deploy.mjs'), fixtureTooling)
+  const snapshot = resolve(root, 'publication')
+  const record = releaseFixture()
+  const prepared = await prepareBundle(
+    root,
+    record.release.sourceCommit,
+    new Date().toISOString(),
+    snapshot,
+  )
+  record.manifest = prepared.manifest
+  record.configuration = prepared.configuration
+  const { assertPublicationFeed, publicationArchive } =
+    await import('../../../tools/deploy/publication.ts')
+  const { serializePodcastRss } =
+    await import('../../../server/rss/serialize.ts')
+  const feed = serializePodcastRss(await publicationArchive(snapshot, record))
+  await expect(
+    assertPublicationFeed(snapshot, record, feed),
+  ).resolves.toBeDefined()
+  await expect(
+    assertPublicationFeed(
+      snapshot,
+      record,
+      feed.replace('</item>', '</broken>'),
+    ),
+  ).rejects.toThrow()
+  const enclosures = [...feed.matchAll(/<enclosure [^>]+\/>/g)].map(
+    ([tag]) => tag,
+  )
+  const swapped = feed
+    .replace(enclosures[0]!, '__E__')
+    .replace(enclosures[1]!, enclosures[0]!)
+    .replace('__E__', enclosures[1]!)
+  await expect(
+    assertPublicationFeed(snapshot, record, swapped),
+  ).rejects.toThrow('feed item mismatch')
+  const omitted = feed.replace(/<podcast:chapters [^>]+\/>/, '')
+  await expect(
+    assertPublicationFeed(snapshot, record, omitted),
+  ).rejects.toThrow('feed item mismatch')
+})
+
+it('loads the fallback route before starting recovery if candidate edge activation fails', async () => {
+  const { candidate, previous } = records()
+  const root = await directory()
+  const d = driver()
+  vi.mocked(d.activate).mockImplementationOnce(async () => {
+    const journal = JSON.parse(
+      await fs.readFile(resolve(root, 'pending.json'), 'utf8'),
+    )
+    expect(journal.phase).toBe('publication-authorized')
+    expect(d.start).not.toHaveBeenCalled()
+    throw new Error('candidate reload failed')
+  })
+  await expect(deployRelease(root, candidate, previous, d)).rejects.toThrow(
+    'restored',
+  )
+  expect(d.restoreEdge).toHaveBeenCalledWith(
+    reconcileFallback(candidate, previous),
+  )
+  expect(vi.mocked(d.restoreEdge).mock.invocationCallOrder[0]).toBeLessThan(
+    vi.mocked(d.start).mock.invocationCallOrder[0]!,
+  )
+})
+
+it('honors a catchable interruption after stop and restores the exact original publication', async () => {
+  const { candidate, previous } = records()
+  const directory = await fs.mkdtemp(
+    resolve(tmpdir(), 'publication-interrupt-'),
+  )
+  directories.push(directory)
+  const d = driver()
+  const controller = new AbortController()
+  vi.mocked(d.stop).mockImplementationOnce(async () =>
+    controller.abort(new Error('SIGTERM')),
+  )
+  await expect(
+    deployRelease(directory, candidate, previous, d, {
+      signal: controller.signal,
+    }),
+  ).rejects.toThrow('restored')
+  expect(d.prepareFallback).not.toHaveBeenCalled()
+  expect(d.start).toHaveBeenCalledExactlyOnceWith(previous)
+  expect(d.restoreEdge).toHaveBeenCalledExactlyOnceWith(previous)
+  await expect(fs.access(resolve(directory, 'pending.json'))).rejects.toThrow()
 })

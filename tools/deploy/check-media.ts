@@ -67,6 +67,7 @@ export async function checkMediaHttp(
   origins: { web: string; media: string },
   full: boolean,
   request: typeof fetch = fetch,
+  directOnly = false,
 ) {
   validateManifest(manifest)
   for (const origin of Object.values(origins)) {
@@ -106,7 +107,7 @@ export async function checkMediaHttp(
       throw new Error(`Range mismatch: ${url}`)
     }
     await bodyDigest(range, length)
-    for (const download of entry.downloads) {
+    for (const download of directOnly ? [] : entry.downloads) {
       const path = '/downloads/' + download.slug
       const redirect = await request(origins.web + path, {
         method: 'HEAD',
