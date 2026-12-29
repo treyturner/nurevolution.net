@@ -102,6 +102,50 @@ export function memoryMiB(value: string) {
     )[match[2]!]!
   )
 }
+type OfflineRollback = {
+  toolBundle: string
+  target: DeploymentRecord
+  current: DeploymentRecord
+}
+
+export async function rollbackOffline(
+  paths: HostPaths,
+  toolBundle: string,
+  run: Execute = execute,
+  request: typeof fetch = fetch,
+  signal?: AbortSignal,
+) {
+  const state = resolve(paths.root, 'state/production')
+  const read = async (file: string) =>
+    JSON.parse(
+      await fs.readFile(resolve(state, file), 'utf8'),
+    ) as DeploymentRecord
+  const [target, current] = await Promise.all([
+    read('previous.json'),
+    read('current.json'),
+  ])
+  const commit = current.release.sourceCommit
+  if (resolve(toolBundle) !== resolve(paths.root, 'tooling/releases', commit))
+    throw new Error(
+      'Offline rollback requires the currently deployed verified bundle',
+    )
+  const publication = publicationRelease(current)
+  if (
+    !publication.configuration.publication ||
+    !target.configuration.publication
+  )
+    throw new Error('Both releases must support publication snapshots')
+  const bundle = resolve(
+    paths.root,
+    'tooling/releases',
+    target.release.sourceCommit,
+  )
+  return deployOnHost(bundle, paths, run, request, publication, {
+    signal,
+    offline: { toolBundle, target, current },
+  })
+}
+
 export async function deployOnHost(
   bundle: string,
   paths: HostPaths,
@@ -111,6 +155,7 @@ export async function deployOnHost(
   options: {
     signal?: AbortSignal
     availableMemoryMiB?: () => Promise<number>
+    offline?: OfflineRollback
   } = {},
 ) {
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]+$/.test(paths.edgeContainer))
@@ -157,7 +202,16 @@ export async function deployOnHost(
         resolve(paths.root, 'profile.json'),
         'utf8',
       )
-      const profile = profileSchema.parse(JSON.parse(profileBytes))
+      const operatorProfile = profileSchema.parse(JSON.parse(profileBytes))
+      const offline = options.offline
+      const profile = offline
+        ? profileSchema.parse(offline.target.profile)
+        : operatorProfile
+      if (
+        offline &&
+        sha256(serialize(profile)) !== offline.target.profileSha256
+      )
+        throw new Error('Offline rollback profile checksum mismatch')
       const state = resolve(stateRoot, profile.environment)
       await fs.mkdir(state, { recursive: true })
       await syncDirectory(stateRoot)
@@ -174,21 +228,63 @@ export async function deployOnHost(
         manifestBytes,
         configBytes,
       )
-      // Bind both the installed file and the executing bundle to the tested
-      // executable; a renderer-only hash cannot identify host/recovery changes.
+      let toolingConfiguration = configuration
+      let toolingRoot = resolve(paths.root, 'tooling')
+      if (offline) {
+        if (
+          !isDeepStrictEqual(
+            { release: record, manifest, configuration },
+            {
+              release: offline.target.release,
+              manifest: offline.target.manifest,
+              configuration: offline.target.configuration,
+            },
+          ) ||
+          !isDeepStrictEqual(
+            JSON.parse(
+              await fs.readFile(resolve(state, 'previous.json'), 'utf8'),
+            ),
+            offline.target,
+          )
+        )
+          throw new Error(
+            'Offline rollback target changed or differs from the retained bundle',
+          )
+        await assertNoSymlinks(offline.toolBundle)
+        toolingRoot = offline.toolBundle
+        const trusted = readRelease(
+          JSON.parse(
+            await fs.readFile(resolve(toolingRoot, 'release.json'), 'utf8'),
+          ),
+          await fs.readFile(resolve(toolingRoot, 'manifest.json'), 'utf8'),
+          await fs.readFile(resolve(toolingRoot, 'configuration.json'), 'utf8'),
+        )
+        if (
+          !isDeepStrictEqual(trusted.record, offline.current.release) ||
+          !isDeepStrictEqual(trusted.manifest, offline.current.manifest) ||
+          !isDeepStrictEqual(
+            trusted.configuration,
+            offline.current.configuration,
+          )
+        )
+          throw new Error(
+            'Current record differs from the offline rollback tooling bundle',
+          )
+        toolingConfiguration = trusted.configuration
+      }
       await verifyTooling(
-        resolve(paths.root, 'tooling/deploy.mjs'),
-        configuration.toolingSha256,
+        resolve(toolingRoot, 'deploy.mjs'),
+        toolingConfiguration.toolingSha256,
       )
       await verifyTooling(
         fileURLToPath(import.meta.url),
-        configuration.toolingSha256,
+        toolingConfiguration.toolingSha256,
       )
       const renderer = await fs.readFile(
-        resolve(paths.root, 'tooling/renderer.sha256'),
+        resolve(toolingRoot, 'renderer.sha256'),
         'utf8',
       )
-      if (renderer.trim() !== configuration.rendererSha256)
+      if (renderer.trim() !== toolingConfiguration.rendererSha256)
         throw new Error('Install the verified release tooling before promotion')
       const edgePath = resolve(paths.edgeDirectory, 'caddy.json')
       const edgeBytes = await fs.readFile(edgePath, 'utf8')
@@ -231,6 +327,8 @@ export async function deployOnHost(
         ))
           throw error
       }
+      if (offline && !isDeepStrictEqual(previous, offline.current))
+        throw new Error('Current deployment changed before offline rollback')
       if (previous) {
         readRelease(
           previous.release,
@@ -274,7 +372,7 @@ export async function deployOnHost(
           ['compose', '-p', project, '-f', file, ...args],
           environment(r),
         )
-      const appId = (file = candidateComposePath) =>
+      const appId = (file = candidateComposePath, all = false) =>
         bounded(
           'docker',
           [
@@ -284,9 +382,7 @@ export async function deployOnHost(
             '-f',
             file,
             'ps',
-            '-q',
-            '--status',
-            'running',
+            ...(all ? ['-aq'] : ['-q', '--status', 'running']),
             'app',
           ],
           environment(candidate),
@@ -313,24 +409,12 @@ export async function deployOnHost(
         try {
           return await run(command, args, env, timeout)
         } catch (cause) {
-          const error = cause as NodeJS.ErrnoException & {
-            killed?: boolean
-            signal?: string
-            stderr?: string
-          }
-          if (
-            error.killed ||
-            error.signal ||
-            error.code === 'ETIMEDOUT' ||
-            /unexpected EOF|broken pipe|connection reset|context canceled/i.test(
-              error.stderr ?? '',
-            )
+          // A nonzero client exit does not acknowledge every daemon request.
+          // In particular, transport errors can look like ordinary exit code 1.
+          throw new RecoveryRequired(
+            `Docker operation may still be in flight: ${args.join(' ')}`,
+            { cause },
           )
-            throw new RecoveryRequired(
-              `Docker operation may still be in flight: ${args.join(' ')}`,
-              { cause },
-            )
-          throw cause
         }
       }
       const composeMutation = (
@@ -414,7 +498,7 @@ export async function deployOnHost(
       const addedAudio = (r: DeploymentRecord) => {
         const manifest = effectiveManifest(r)
         if (!previous) return []
-        const accepted = effectiveManifest(previous)
+        const accepted = offline ? manifest : effectiveManifest(previous)
         const slugs = new Set(
           manifest.episodes
             .filter(
@@ -566,7 +650,8 @@ export async function deployOnHost(
           }
         },
         async prepare() {
-          await run('docker', ['pull', expectedImages(record).app])
+          if (!offline)
+            await run('docker', ['pull', expectedImages(record).app])
           const image = JSON.parse(
             await run('docker', [
               'image',
@@ -797,8 +882,8 @@ export async function deployOnHost(
           if (failure) throw failure.error
         },
         async stop() {
-          if (!previous && !(await appId())) return
           try {
+            if (!(await appId(candidateComposePath, true))) return
             await composeMutation(
               candidate,
               ['stop', 'app'],
@@ -809,7 +894,8 @@ export async function deployOnHost(
               ['rm', '-f', 'app'],
               candidateComposePath,
             )
-            if (await appId()) throw new Error('App still running')
+            if (await appId(candidateComposePath, true))
+              throw new Error('Owned app container still exists')
           } catch (cause) {
             throw new RecoveryRequired(
               'Cannot confirm owned app has stopped: ' + project,
@@ -949,6 +1035,7 @@ export async function deployOnHost(
       }
       return deployRelease(state, candidate, previous, driver, {
         signal: options.signal,
+        routesBeforeStart: !!offline,
         recovery: { project, probeName, originalEdge: edge },
       })
     }),

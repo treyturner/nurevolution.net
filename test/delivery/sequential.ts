@@ -2,10 +2,13 @@ import assert from 'node:assert/strict'
 import * as fs from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { randomBytes } from 'node:crypto'
+import { createServer } from 'node:net'
+import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
 import {
   deployOnHost,
   execute,
+  rollbackOffline,
   waitReady,
   type Execute,
 } from '../../tools/deploy/host.ts'
@@ -20,12 +23,8 @@ import {
   type DeploymentRecord,
 } from '../../tools/deploy/release.ts'
 import { listFiles } from '../../tools/content/files.ts'
-import {
-  assertPublicationFeed,
-  verifyPublication,
-} from '../../tools/deploy/publication.ts'
-import { atomicWrite, withLock } from '../../tools/deploy/deploy.ts'
-import { renderSite, replaceSite } from '../../tools/deploy/render-config.ts'
+import { assertPublicationFeed } from '../../tools/deploy/publication.ts'
+import { atomicWrite } from '../../tools/deploy/deploy.ts'
 import { deliveryFixture } from './fixture.ts'
 
 const id = 'nurevolution-serial-' + randomBytes(5).toString('hex')
@@ -309,6 +308,11 @@ async function makeRelease(
     configuration.rendererSha256 + '\n',
   )
   await fs.writeFile(resolve(retained, 'delivery-evidence.json'), '{}')
+  await sealRetained(retained)
+  return { bundle, release }
+}
+
+async function sealRetained(retained: string) {
   await execute('python3', [
     '-c',
     `
@@ -325,7 +329,6 @@ proof = {'runId': '1', 'artifactId': 1, 'sourceCommit': directory.name,
 `,
     retained,
   ])
-  return { bundle, release }
 }
 
 await fs.mkdir(edgeDirectory, { recursive: true, mode: 0o755 })
@@ -570,154 +573,143 @@ try {
       'nurevolution-production-probe-' + newest.release.sourceCommit,
     ),
   )
-  // Rehearse offline operator replay with the retained original app and the most
-  // recently exposed publication. Use the installed bootstrap's verification
-  // functions directly, since its rollback dispatch drops the override.
+  // Run the operator wrapper end to end. Its subprocess uses the production
+  // rollback entry point with this fixture's local image mapping and TLS client.
   const state = resolve(root, 'state/production')
-  const original = fixtures[0]!
-  const selected = { ...original, publication: saved.publication }
-  const intended = resolve(state, 'operator-target.json')
-  await fs.writeFile(intended, serialize(selected))
+  const prior = JSON.parse(
+    await fs.readFile(resolve(state, 'previous.json'), 'utf8'),
+  ) as DeploymentRecord
+  assert.equal(prior.release.sourceCommit, before.release.sourceCommit)
   const retained = resolve(
     root,
     'tooling/releases',
     before.release.sourceCommit,
   )
-  const verifyRetained = () =>
-    execute('python3', [
-      '-c',
-      `
-from pathlib import Path
-from runpy import run_path
-import json, sys
-bootstrap = run_path('deploy/bootstrap.py')
-bootstrap['for_record'](Path(sys.argv[1]), json.loads(Path(sys.argv[2]).read_text()))
-`,
-      root,
-      intended,
-    ])
-  const archivedManifest = resolve(retained, 'manifest.json')
-  const manifestBytes = await fs.readFile(archivedManifest)
-  await fs.writeFile(archivedManifest, '{}')
-  await assert.rejects(verifyRetained(), /Cached release file changed/)
-  await fs.writeFile(archivedManifest, manifestBytes)
-  await verifyRetained()
-  assert.equal(sha256(serialize(selected.profile)), selected.profileSha256)
-  assert.equal(
-    await imageConfigDigest(
-      tags.get(expectedImages(selected.release).app)!,
-      execute,
-      root,
-    ),
-    selected.release.imageId,
+  const oldToolFile = process.env.NUREVOLUTION_PRE_TT58_TOOL
+  const oldTool = oldToolFile
+    ? await fs.readFile(oldToolFile)
+    : Buffer.concat([
+        Buffer.from('// distinct earlier fixture tool\n'),
+        tooling,
+      ])
+  assert.notEqual(sha256(oldTool), sha256(tooling))
+  prior.configuration.toolingSha256 = sha256(oldTool)
+  prior.release.configurationSha256 = sha256(serialize(prior.configuration))
+  await fs.writeFile(resolve(retained, 'deploy.mjs'), oldTool)
+  await fs.writeFile(
+    resolve(retained, 'configuration.json'),
+    serialize(prior.configuration),
   )
-  const snapshot = resolve(root, 'publications', newest.release.sourceCommit)
-  await verifyPublication(snapshot, selected.publication!)
-  await withLock(resolve(root, 'state/deploy.lock'), () =>
-    withLock(resolve(edgeDirectory, 'deploy.lock'), async () => {
-      const journal = resolve(state, 'pending.json')
-      await atomicWrite(
-        journal,
-        serialize({
-          phase: 'publication-authorized',
-          original: saved,
-          previous: selected,
-        }),
-      )
-      const activeCompose = resolve(state, 'compose.yaml')
-      const env = {
-        APP_IMAGE: expectedImages(selected.release).app,
-        APP_MEMORY_MIB: String(profile.appMemoryMiB),
-        DEPLOY_ENVIRONMENT: 'production',
-        WEB_ORIGIN: profile.webOrigin,
-        MEDIA_ORIGIN: profile.mediaOrigin,
-        PUBLICATION_ROOT: snapshot,
-        MEDIA_AUDIO_ROOT: resolve(media, 'audio'),
-        VIRTUAL_PLAYBACK: 'false',
-      }
-      const compose = (...args: string[]) =>
-        executeFixture(
-          'docker',
-          [
-            'compose',
-            '-p',
-            'nurevolution-production',
-            '-f',
-            activeCompose,
-            ...args,
-          ],
-          env,
-        )
-      await compose('stop', 'app')
-      await compose('rm', '-f', 'app')
-      await assert.rejects(
-        deployOnHost(newest.bundle, paths, executeFixture, acceptRequest),
-        /lock unavailable/,
-      )
-      const edgePath = resolve(edgeDirectory, 'caddy.json')
-      const newRoutes = replaceSite(
-        JSON.parse(await fs.readFile(edgePath, 'utf8')),
-        renderSite(fixtures[2]!.manifest, selected.profile),
-      )
-      await atomicWrite(edgePath, serialize(newRoutes), 0o644)
-      await docker([
-        'exec',
-        edgeContainer,
-        'caddy',
-        'validate',
-        '--config',
-        '/etc/caddy/caddy.json',
-      ])
-      await docker([
-        'exec',
-        edgeContainer,
-        'caddy',
-        'reload',
-        '--config',
-        '/etc/caddy/caddy.json',
-      ])
-      assert.equal(
-        (
-          await fetchLocal(profile.mediaOrigin + newEnclosure, {
-            headers: { range: 'bytes=0-0' },
-          })
-        ).status,
-        206,
-      )
-      const available =
-        Number(
-          /MemAvailable:\s+(\d+)/.exec(
-            await fs.readFile('/proc/meminfo', 'utf8'),
-          )?.[1],
-        ) / 1024
-      assert.ok(available >= profile.appMemoryMiB + profile.reserveMemoryMiB)
-      await atomicWrite(activeCompose, selected.configuration.compose)
-      await compose('up', '-d', '--no-deps', '--pull', 'never', 'app')
-      await waitReady(async () => {
-        const response = await fetchLocal(profile.webOrigin + '/api/health')
-        assert.equal(
-          ((await response.json()) as { release: string }).release,
-          before.release.sourceCommit,
-        )
-      }, 15)
-      const replayed = await fetchLocal(profile.webOrigin + '/feed/podcast')
-      await assertPublicationFeed(snapshot, selected, await replayed.text())
-      await atomicWrite(resolve(state, 'current.json'), serialize(selected))
-      await atomicWrite(resolve(state, 'previous.json'), serialize(saved))
-      await execute('python3', [
+  await fs.writeFile(
+    resolve(retained, 'release.json'),
+    serialize(prior.release),
+  )
+  await sealRetained(retained)
+  await atomicWrite(resolve(state, 'previous.json'), serialize(prior))
+  await fs.writeFile(resolve(root, 'edge-container'), edgeContainer)
+  await fs.writeFile(resolve(root, 'production-enabled'), '')
+
+  const socketPath = resolve(root, 'rollback.sock')
+  let invoked = 0
+  let rollbackError: unknown
+  const bridge = createServer((socket) => {
+    socket.setEncoding('utf8')
+    let input = ''
+    socket.on('data', (chunk: string) => {
+      input += chunk
+      if (!input.endsWith('\n')) return
+      void (async () => {
+        try {
+          const args = JSON.parse(input) as string[]
+          invoked++
+          const toolBundle = resolve(
+            root,
+            'tooling/releases',
+            saved.release.sourceCommit,
+          )
+          assert.deepEqual(args, [
+            process.execPath,
+            resolve(toolBundle, 'deploy.mjs'),
+            'rollback-offline',
+            '--tool-bundle',
+            toolBundle,
+            '--root',
+            root,
+            '--edge-directory',
+            edgeDirectory,
+            '--edge-container',
+            edgeContainer,
+          ])
+          await rollbackOffline(
+            paths,
+            toolBundle,
+            executeFixture,
+            acceptRequest,
+          )
+          socket.end('0\n')
+        } catch (error) {
+          rollbackError = error
+          socket.end('1\n')
+        }
+      })()
+    })
+  })
+  bridge.listen(socketPath)
+  await once(bridge, 'listening')
+  try {
+    const operator = () =>
+      execute('python3', [
         '-c',
         `
 from pathlib import Path
 from runpy import run_path
-import sys
-run_path('deploy/bootstrap.py')['activate'](Path(sys.argv[1]), sys.argv[2])
+from types import SimpleNamespace
+import json, socket, sys
+root, edge, endpoint, node = sys.argv[1:]
+bootstrap = run_path('deploy/bootstrap.py')
+bootstrap['node_runtime'] = lambda: (node, {})
+def invoke(args, **_):
+    with socket.socket(socket.AF_UNIX) as client:
+        client.connect(endpoint)
+        client.sendall(json.dumps(args).encode() + b'\\n')
+        return SimpleNamespace(returncode=int(client.makefile('rb').readline()))
+raise SystemExit(run_path('deploy/rollback-offline.py')['rollback'](Path(root), Path(edge), bootstrap, invoke))
 `,
         root,
-        before.release.sourceCommit,
+        edgeDirectory,
+        socketPath,
+        process.execPath,
       ])
-      await fs.unlink(journal)
-    }),
-  )
+    const archivedTool = resolve(retained, 'deploy.mjs')
+    await fs.writeFile(archivedTool, 'altered retained tool')
+    await assert.rejects(operator(), /Cached release file changed/)
+    assert.equal(invoked, 0)
+    await fs.writeFile(archivedTool, oldTool)
+    await operator().catch((error: unknown) => {
+      throw rollbackError ?? error
+    })
+    assert.equal(invoked, 1)
+    assert.equal(
+      sha256(await fs.readFile(resolve(root, 'tooling/deploy.mjs'))),
+      sha256(oldTool),
+    )
+    const restored = JSON.parse(
+      await fs.readFile(resolve(state, 'current.json'), 'utf8'),
+    ) as DeploymentRecord
+    assert.equal(restored.release.sourceCommit, before.release.sourceCommit)
+    assert.equal(
+      restored.publication?.release.sourceCommit,
+      newest.release.sourceCommit,
+    )
+    const replayed = await fetchLocal(profile.webOrigin + '/feed/podcast')
+    await assertPublicationFeed(
+      resolve(root, 'publications', newest.release.sourceCommit),
+      restored,
+      await replayed.text(),
+    )
+  } finally {
+    await new Promise<void>((done) => bridge.close(() => done()))
+  }
   const outages = traces.flatMap((value, index) => {
     if (
       value.app ||
@@ -744,6 +736,8 @@ run_path('deploy/bootstrap.py')['activate'](Path(sys.argv[1]), sys.argv[2])
         observedNewFeedBeforeFailure: sawNewFeed,
         rejectedMissingNewEnclosure: deniedNewEnclosure,
         verifiedOfflineRollback: true,
+        originalPreTT58Tool: !!oldToolFile,
+        retainedToolSha256: sha256(oldTool),
         maxRunningApps: Math.max(...traces.map((sample) => sample.apps)),
         HTTPSsamples: traces.length,
         outages,

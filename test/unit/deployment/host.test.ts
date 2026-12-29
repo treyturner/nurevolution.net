@@ -4,6 +4,7 @@ import { resolve } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import {
   deployOnHost,
+  rollbackOffline,
   execute,
   waitReady,
   memoryMiB,
@@ -215,7 +216,7 @@ async function fixture(publication = false) {
     ),
   )
   const paths = { root, edgeDirectory, edgeContainer: 'shared-edge' }
-  const changePublication = async () => {
+  const changePublication = async (remappedAudio = false) => {
     originalCommit = record.release.sourceCommit
     originalDigest = record.release.imageDigest
     const show = resolve(snapshot, 'content/show.json')
@@ -225,6 +226,35 @@ async function fixture(publication = false) {
     record.configuration.publication!.files.find(
       (entry) => entry.path === 'content/show.json',
     )!.sha256 = sha256(await fs.readFile(show))
+    if (remappedAudio) {
+      const target = record.manifest.assets
+        .filter((entry) => entry.public && entry.asset.kind === 'audio')
+        .at(-1)!.asset
+      target.sha256 = sha256(
+        'fixture media bytes updated at the same enclosure',
+      )
+      for (const path of [
+        'content/assets.json',
+        'playback/manifest.json',
+      ] as const) {
+        const file = resolve(snapshot, path)
+        const document = JSON.parse(await fs.readFile(file, 'utf8'))
+        if (path === 'content/assets.json') {
+          document.assets.find(
+            (asset: { id: string }) => asset.id === target.id,
+          ).sha256 = target.sha256
+        } else {
+          document.entries.find(
+            (entry: { assetId: string }) => entry.assetId === target.id,
+          ).sourceSha256 = target.sha256
+        }
+        const bytes = serialize(document)
+        await fs.writeFile(file, bytes)
+        record.configuration.publication!.files.find(
+          (entry) => entry.path === path,
+        )!.sha256 = sha256(bytes)
+      }
+    }
     record.release.sourceCommit =
       record.configuration.sourceCommit =
       record.manifest.sourceCommit =
@@ -585,7 +615,7 @@ it('restores the prior edge/app when HTTPS acceptance or startup fails', async (
   const original = f.run.getMockImplementation()!
   let lookups = 0
   f.run.mockImplementation(async (cmd, args, env) => {
-    if (args.includes('ps') && ++lookups === 3) {
+    if (args.includes('--status') && ++lookups === 2) {
       return ''
     }
     return original(cmd, args, env)
@@ -737,9 +767,10 @@ it('restarts the prior release with its accepted memory limit after a reduced li
   )
   const original = f.run.getMockImplementation()!
   f.run.mockClear()
+  let restarting = false
   f.run.mockImplementation(async (command, args, env, timeout) => {
-    if (args.includes('up') && env?.APP_MEMORY_MIB === '128')
-      throw new Error('Candidate OOM: insufficient memory limit')
+    if (args.includes('up')) restarting = env?.APP_MEMORY_MIB === '128'
+    if (args.includes('--status') && restarting) return ''
     return original(command, args, env, timeout)
   })
   await expect(
@@ -986,3 +1017,149 @@ it.each([447, Number.NaN])(
     expect(memory).toHaveBeenCalledTimes(3)
   },
 )
+
+it.each([false, true])(
+  'retains the journal when a transport timeout can start an app later (%s existing)',
+  async (existing) => {
+    const f = await fixture()
+    if (existing) await deployOnHost(f.bundle, f.paths, f.run, f.request)
+    const original = f.run.getMockImplementation()!
+    let lateStart: (() => Promise<string>) | undefined
+    f.run.mockClear().mockImplementation(async (command, args, ...rest) => {
+      if (args.includes('up')) {
+        lateStart = () => original(command, args, ...rest)
+        throw Object.assign(new Error('Docker transport timeout'), {
+          code: 1,
+          stderr:
+            'context deadline exceeded (Client.Timeout exceeded while awaiting headers)',
+        })
+      }
+      return original(command, args, ...rest)
+    })
+    await expect(
+      deployOnHost(f.bundle, f.paths, f.run, f.request),
+    ).rejects.toThrow('Docker operation may still be in flight')
+    expect(f.run.mock.calls.at(-1)?.[1]).toContain('up')
+    expect(lateStart).toBeDefined()
+    await lateStart!()
+    const state = resolve(f.root, 'state/production')
+    expect(
+      JSON.parse(await fs.readFile(resolve(state, 'pending.json'), 'utf8'))
+        .phase,
+    ).toBe('prepared')
+    if (!existing)
+      await expect(
+        fs.access(resolve(state, 'last-attempt.json')),
+      ).rejects.toThrow()
+    await fs.access(resolve(f.root, 'state/deploy.lock'))
+    await fs.access(resolve(f.paths.edgeDirectory, 'deploy.lock'))
+    f.run.mockClear()
+    await expect(
+      deployOnHost(f.bundle, f.paths, f.run, f.request),
+    ).rejects.toThrow('lock unavailable')
+    expect(f.run).not.toHaveBeenCalled()
+  },
+)
+
+it.each([false, true])(
+  'reconciles a restarting first app before declaring it undeployed (remove leaves instance: %s)',
+  async (stillPresent) => {
+    const f = await fixture()
+    const original = f.run.getMockImplementation()!
+    let restarting = false
+    f.run.mockImplementation(async (command, args, ...rest) => {
+      if (args.includes('up')) {
+        restarting = true
+        return ''
+      }
+      if (args.includes('ps'))
+        return restarting && args.includes('-aq') ? 'restarting-app' : ''
+      if (args.includes('rm') && args[0] === 'compose' && !stillPresent)
+        restarting = false
+      return original(command, args, ...rest)
+    })
+    const state = resolve(f.root, 'state/production')
+    await expect(
+      deployOnHost(f.bundle, f.paths, f.run, f.request),
+    ).rejects.toThrow(
+      stillPresent ? 'Deployment and recovery failed' : 'undeployed',
+    )
+    const commands = f.run.mock.calls.map(([, args]) => args)
+    const remove = commands.findIndex(
+      (args) => args.includes('rm') && args[0] === 'compose',
+    )
+    expect(remove).toBeGreaterThan(
+      commands.findIndex((args) => args.includes('stop')),
+    )
+    expect(commands[remove + 1]).toContain('-aq')
+    if (stillPresent) {
+      await fs.access(resolve(state, 'pending.json'))
+      await fs.access(resolve(f.root, 'state/deploy.lock'))
+    } else {
+      expect(restarting).toBe(false)
+      await expect(fs.access(resolve(state, 'pending.json'))).rejects.toThrow()
+      expect(
+        JSON.parse(
+          await fs.readFile(resolve(state, 'last-attempt.json'), 'utf8'),
+        ).outcome,
+      ).toBe('undeployed')
+    }
+  },
+)
+
+it('verifies the current rollback tool and restores the retained profile without pulling', async () => {
+  const f = await fixture(true)
+  await deployOnHost(f.bundle, f.paths, f.run, f.request)
+  await deployOnHost(f.bundle, f.paths, f.run, f.request)
+  const bundle = resolve(
+    f.root,
+    'tooling/releases',
+    f.record.release.sourceCommit,
+  )
+  await fs.cp(f.bundle, bundle, { recursive: true })
+  await fs.copyFile(
+    resolve(f.root, 'tooling/renderer.sha256'),
+    resolve(bundle, 'renderer.sha256'),
+  )
+  await fs.writeFile(
+    resolve(f.root, 'profile.json'),
+    serialize({ ...profile, appMemoryMiB: 128 }),
+  )
+  f.run.mockClear()
+  await expect(
+    rollbackOffline(f.paths, f.bundle, f.run, f.request),
+  ).rejects.toThrow('currently deployed verified bundle')
+  expect(f.run).not.toHaveBeenCalled()
+  const restored = await rollbackOffline(f.paths, bundle, f.run, f.request)
+  expect(restored.profile.appMemoryMiB).toBe(profile.appMemoryMiB)
+  expect(restored.publication?.release).toEqual(f.record.release)
+  const calls = f.run.mock.calls.map(([, args]) => args)
+  expect(calls.some((args) => args[0] === 'pull')).toBe(false)
+  expect(calls.findIndex((args) => args.includes('wget'))).toBeLessThan(
+    calls.findIndex((args) => args.includes('up')),
+  )
+})
+
+it('checks changed enclosure bytes before app startup and during public acceptance', async () => {
+  const f = await fixture(true)
+  await deployOnHost(f.bundle, f.paths, f.run, f.request)
+  await f.changePublication(true)
+  const target = f.record.manifest.assets
+    .filter((entry) => entry.public && entry.asset.kind === 'audio')
+    .at(-1)!.asset.url
+  let starting = false
+  const docker = f.run.getMockImplementation()!
+  const request = f.request.getMockImplementation()!
+  const startupStates: boolean[] = []
+  f.run.mockImplementation(async (command, args, ...rest) => {
+    if (args.includes('up')) starting = true
+    return docker(command, args, ...rest)
+  })
+  f.request.mockImplementation(async (input, init) => {
+    if (String(input) === target && init?.method === 'HEAD')
+      startupStates.push(starting)
+    return request(input, init)
+  })
+  await deployOnHost(f.bundle, f.paths, f.run, f.request)
+  expect(startupStates).toEqual([false, true])
+})

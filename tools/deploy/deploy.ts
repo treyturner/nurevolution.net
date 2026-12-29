@@ -139,7 +139,11 @@ export async function deployRelease(
   candidate: DeploymentRecord,
   previous: DeploymentRecord | undefined,
   driver: DeploymentDriver,
-  context: { signal?: AbortSignal; recovery?: unknown } = {},
+  context: {
+    signal?: AbortSignal
+    recovery?: unknown
+    routesBeforeStart?: boolean
+  } = {},
 ) {
   const fallback = reconcileFallback(candidate, previous)
   const changedPublication = !!fallback && fallback !== previous
@@ -193,14 +197,15 @@ export async function deployRelease(
       restore = fallback
     }
     driver.startWindow?.('candidate')
-    if (changedPublication) await driver.activate(true)
+    const activateFirst = changedPublication || context.routesBeforeStart
+    if (activateFirst) await driver.activate(true)
     await driver.checkMemory?.(promotionProfiles)
     context.signal?.throwIfAborted()
     await driver.start(candidate)
     context.signal?.throwIfAborted()
     await driver.ready(candidate)
     context.signal?.throwIfAborted()
-    if (!changedPublication) await driver.activate()
+    if (!activateFirst) await driver.activate()
     await driver.accept(candidate)
     context.signal?.throwIfAborted()
     await persist('accepted')
