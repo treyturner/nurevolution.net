@@ -16,6 +16,21 @@ import { publishImages } from './publish.ts'
 import { backup } from './backup.ts'
 import { profileSchema } from './render-config.ts'
 
+async function withDeploymentSignals<T>(
+  operation: (signal: AbortSignal) => Promise<T>,
+) {
+  const controller = new AbortController()
+  const signals = ['SIGHUP', 'SIGINT', 'SIGTERM'] as const
+  const cancel = (signal: NodeJS.Signals) =>
+    controller.abort(new Error('Deployment interrupted by ' + signal))
+  for (const signal of signals) process.on(signal, cancel)
+  try {
+    return await operation(controller.signal)
+  } finally {
+    for (const signal of signals) process.off(signal, cancel)
+  }
+}
+
 export async function deploymentCli(
   args: string[],
   print: (value: string) => void = console.log,
@@ -67,11 +82,20 @@ export async function deploymentCli(
   } else if (command === 'deploy') {
     print(
       serialize(
-        await deployOnHost(get('bundle'), {
-          root: get('root'),
-          edgeDirectory: get('edge-directory'),
-          edgeContainer: get('edge-container'),
-        }),
+        await withDeploymentSignals((signal) =>
+          deployOnHost(
+            get('bundle'),
+            {
+              root: get('root'),
+              edgeDirectory: get('edge-directory'),
+              edgeContainer: get('edge-container'),
+            },
+            undefined,
+            undefined,
+            undefined,
+            { signal },
+          ),
+        ),
       ),
     )
   } else if (command === 'rollback') {
@@ -100,16 +124,19 @@ export async function deploymentCli(
         )
       print(
         serialize(
-          await deployOnHost(
-            bundle,
-            {
-              root,
-              edgeDirectory: get('edge-directory'),
-              edgeContainer: get('edge-container'),
-            },
-            undefined,
-            undefined,
-            previous.publication,
+          await withDeploymentSignals((signal) =>
+            deployOnHost(
+              bundle,
+              {
+                root,
+                edgeDirectory: get('edge-directory'),
+                edgeContainer: get('edge-container'),
+              },
+              undefined,
+              undefined,
+              previous.publication,
+              { signal },
+            ),
           ),
         ),
       )

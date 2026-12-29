@@ -1,8 +1,8 @@
 import * as fs from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { isDeepStrictEqual, promisify } from 'node:util'
 import { execFile } from 'node:child_process'
-import { promisify } from 'node:util'
 import { setTimeout as delay } from 'node:timers/promises'
 import { assertNoSymlinks } from '../content/files.ts'
 import { checkAssets } from './stage-assets.ts'
@@ -12,6 +12,8 @@ import { imageConfigDigest } from './image-identity.ts'
 import {
   atomicWrite,
   deployRelease,
+  equivalentPublication,
+  RecoveryRequired,
   syncDirectory,
   withLock,
   type DeploymentDriver,
@@ -25,7 +27,12 @@ import {
   effectiveManifest,
   publicationRelease,
 } from './release.ts'
-import { verifyPublication, publicationProbe } from './publication.ts'
+import {
+  assertPublicationFeed,
+  publicationArchive,
+  publicationProbe,
+  verifyPublication,
+} from './publication.ts'
 import {
   profileSchema,
   renderSite,
@@ -101,6 +108,10 @@ export async function deployOnHost(
   run: Execute = execute,
   request: typeof fetch = fetch,
   selectedPublication?: PublicationRelease,
+  options: {
+    signal?: AbortSignal
+    availableMemoryMiB?: () => Promise<number>
+  } = {},
 ) {
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]+$/.test(paths.edgeContainer))
     throw new Error('Invalid edge container')
@@ -263,20 +274,246 @@ export async function deployOnHost(
           ['compose', '-p', project, '-f', file, ...args],
           environment(r),
         )
-      const appId = async () =>
-        (await compose(candidate, ['ps', '-aq', 'app'])).trim()
+      const appId = (file = candidateComposePath) =>
+        bounded(
+          'docker',
+          [
+            'compose',
+            '-p',
+            project,
+            '-f',
+            file,
+            'ps',
+            '-q',
+            '--status',
+            'running',
+            'app',
+          ],
+          environment(candidate),
+        )
+      const probeName = `${project}-probe-${record.sourceCommit}`
+      let deadline: number | undefined
+      const remaining = () => {
+        if (deadline === undefined) return undefined
+        const milliseconds = deadline - Date.now()
+        if (milliseconds <= 0)
+          throw new Error('Deployment operation deadline exceeded')
+        return milliseconds
+      }
+      const bounded: Execute = (command, args, env, timeout, trimOutput) =>
+        run(
+          command,
+          args,
+          env,
+          Math.min(timeout ?? 300_000, remaining() ?? 300_000),
+          trimOutput,
+        )
+      const mutate: Execute = async (command, args, env) => {
+        const timeout = remaining()
+        try {
+          return await run(command, args, env, timeout)
+        } catch (cause) {
+          const error = cause as NodeJS.ErrnoException & {
+            killed?: boolean
+            signal?: string
+            stderr?: string
+          }
+          if (
+            error.killed ||
+            error.signal ||
+            error.code === 'ETIMEDOUT' ||
+            /unexpected EOF|broken pipe|connection reset|context canceled/i.test(
+              error.stderr ?? '',
+            )
+          )
+            throw new RecoveryRequired(
+              `Docker operation may still be in flight: ${args.join(' ')}`,
+              { cause },
+            )
+          throw cause
+        }
+      }
+      const composeMutation = (
+        r: DeploymentRecord,
+        args: string[],
+        file = composePath,
+      ) =>
+        mutate(
+          'docker',
+          ['compose', '-p', project, '-f', file, ...args],
+          environment(r),
+        )
+      const availableMemoryMiB =
+        options.availableMemoryMiB ??
+        (async () => {
+          const mem = await fs.readFile('/proc/meminfo', 'utf8')
+          return Number(/MemAvailable:\s+(\d+)/.exec(mem)?.[1]) / 1024
+        })
+      const memoryBudget = (r: DeploymentRecord) =>
+        r.profile.appMemoryMiB + r.profile.reserveMemoryMiB
+      const requireMemory = async (
+        records: DeploymentRecord[],
+        reclaimableMiB = 0,
+      ) => {
+        const available = await availableMemoryMiB()
+        const required = Math.max(...records.map(memoryBudget))
+        if (
+          !Number.isFinite(available) ||
+          available + reclaimableMiB < required
+        )
+          throw new Error(
+            `Insufficient memory headroom: ${available} MiB available, ${reclaimableMiB} MiB reclaimable, ${required} MiB required`,
+          )
+      }
+      const timedRequest: typeof fetch = (input, init) => {
+        const timeout = remaining()
+        if (timeout === undefined) return request(input, init)
+        const signal = AbortSignal.timeout(timeout)
+        return request(input, {
+          ...init,
+          signal: init?.signal
+            ? AbortSignal.any([init.signal, signal])
+            : signal,
+        })
+      }
+      const runProbe = async (id: string, r: DeploymentRecord) =>
+        assertPublicationFeed(
+          environment(r).PUBLICATION_ROOT,
+          r,
+          await bounded(
+            'docker',
+            [
+              'exec',
+              id,
+              'node',
+              '--input-type=module',
+              '-e',
+              publicationProbe(r),
+            ],
+            undefined,
+            undefined,
+            false,
+          ),
+        )
+      const waitForApp = (id: string, r: DeploymentRecord) =>
+        waitReady(
+          async () => {
+            await bounded('docker', [
+              'exec',
+              id,
+              'node',
+              '-e',
+              `const r=await fetch('http://127.0.0.1:3000/api/health',{signal:AbortSignal.timeout(4000)});const b=await r.json();if(!r.ok||b.release!==${JSON.stringify(r.release.sourceCommit)})process.exit(1)`,
+            ])
+          },
+          Math.min(
+            r.profile.readinessSeconds,
+            (remaining() ?? Infinity) / 1000,
+          ),
+        )
+      const addedAudio = (r: DeploymentRecord) => {
+        const manifest = effectiveManifest(r)
+        if (!previous) return []
+        const accepted = effectiveManifest(previous)
+        const slugs = new Set(
+          manifest.episodes
+            .filter(
+              (item) =>
+                !accepted.episodes.some((old) => isDeepStrictEqual(old, item)),
+            )
+            .map(({ slug }) => slug),
+        )
+        return manifest.assets.filter(
+          (e) =>
+            e.public &&
+            e.asset.kind === 'audio' &&
+            (!accepted.assets.some(
+              (old) => old.public && isDeepStrictEqual(old.asset, e.asset),
+            ) ||
+              e.episodeSlugs.some((slug) => slugs.has(slug))),
+        )
+      }
+      const probeRoutes = async (r: DeploymentRecord) => {
+        const manifest = effectiveManifest(r)
+        const assets = addedAudio(r)
+        const slugs = new Set(
+          assets.flatMap((entry) => entry.downloads.map(({ slug }) => slug)),
+        )
+        if (assets.length)
+          await checkMediaHttp(
+            {
+              ...manifest,
+              assets,
+              episodes: manifest.episodes.filter((episode) =>
+                slugs.has(episode.slug),
+              ),
+            },
+            { web: r.profile.webOrigin, media: r.profile.mediaOrigin },
+            false,
+            timedRequest,
+            true,
+          )
+      }
+      const checkResource = async (url: string, r: DeploymentRecord) => {
+        const path = new URL(url)
+        const response = await timedRequest(
+          r.profile.webOrigin + path.pathname + path.search,
+          {
+            method: 'HEAD',
+            redirect: 'error',
+            cache: 'no-store',
+            signal: AbortSignal.timeout(10_000),
+          },
+        )
+        if (!response.ok)
+          throw new Error('Advertised resource unavailable: ' + path.pathname)
+      }
+      const confirmRoutes = async (config: JsonObject) => {
+        const routes = (
+          config.apps as {
+            http: { servers: { https: { routes: Array<JsonObject> } } }
+          }
+        ).http.servers.https.routes
+        const loaded = JSON.parse(
+          await bounded('docker', [
+            'exec',
+            paths.edgeContainer,
+            'wget',
+            '-qO-',
+            '--header=Host: localhost:2019',
+            'http://127.0.0.1:2019/config/apps/http/servers/https/routes/',
+          ]),
+        ) as Array<JsonObject>
+        const site = (r: JsonObject) => r['@id'] === 'nurevolution'
+        if (!isDeepStrictEqual(loaded.filter(site), routes.filter(site)))
+          throw new Error(
+            'Loaded nurevolution routes differ from the verified configuration',
+          )
+      }
       const edgeCommand = (args: string[]) =>
         run('docker', ['exec', paths.edgeContainer, 'caddy', ...args])
-      const activate = async (bytes: string) => {
-        await atomicWrite(edgePath, bytes, 0o644)
-        await edgeCommand(['reload', '--config', '/etc/caddy/caddy.json'])
+      const activate = async (bytes: string, verify = false) => {
+        try {
+          await atomicWrite(edgePath, bytes, 0o644)
+        } catch (cause) {
+          throw new RecoveryRequired(
+            'Cannot confirm durable Caddy configuration',
+            { cause },
+          )
+        }
+        await mutate('docker', [
+          'exec',
+          paths.edgeContainer,
+          'caddy',
+          'reload',
+          '--config',
+          '/etc/caddy/caddy.json',
+        ])
+        if (verify) await confirmRoutes(JSON.parse(bytes))
       }
       const driver: DeploymentDriver = {
         async preflight() {
-          const mem = await fs.readFile('/proc/meminfo', 'utf8')
-          const availableMiB =
-            Number(/MemAvailable:\s+(\d+)/.exec(mem)?.[1]) / 1024
-          const current = previous ? await appId() : ''
+          const current = previous ? await appId(composePath) : ''
           const reclaimableMiB = current
             ? memoryMiB(
                 await run('docker', [
@@ -288,21 +525,10 @@ export async function deployOnHost(
                 ]),
               )
             : 0
-          if (
-            !(
-              availableMiB + reclaimableMiB >=
-              Math.max(
-                profile.reserveMemoryMiB + profile.appMemoryMiB,
-                previous
-                  ? previous.profile.reserveMemoryMiB +
-                      previous.profile.appMemoryMiB
-                  : 0,
-              )
-            )
+          await requireMemory(
+            previous ? [candidate, previous] : [candidate],
+            reclaimableMiB,
           )
-            throw new Error(
-              'Insufficient memory headroom; measure/reduce other workloads before deployment',
-            )
           const disk = await fs.statfs(paths.root)
           if (disk.bavail * disk.bsize < profile.minimumFreeDiskMiB * 1024 ** 2)
             throw new Error('Insufficient disk headroom')
@@ -426,30 +652,89 @@ export async function deployOnHost(
             '/etc/caddy/candidate.json',
           ])
         },
-        async prepareFallback(fallback) {
-          await verifyPublication(
-            environment(fallback).PUBLICATION_ROOT,
-            publicationRelease(fallback),
-          )
-          const available =
-            Number(
-              /MemAvailable:\s+(\d+)/.exec(
-                await fs.readFile('/proc/meminfo', 'utf8'),
-              )?.[1],
-            ) / 1024
+        async prepareRecovery(original, fallback) {
+          if (fallback !== original) {
+            const existing = await run('docker', [
+              'ps',
+              '-aq',
+              '--filter',
+              'name=^/' + probeName + '$',
+            ])
+            if (existing)
+              throw new RecoveryRequired(
+                'An unresolved fallback probe already exists: ' + probeName,
+              )
+          }
+
+          if (original.configuration.publication) {
+            await verifyPublication(
+              environment(original).PUBLICATION_ROOT,
+              publicationRelease(original),
+            )
+          }
+          if (fallback !== original) {
+            const config = serialize(
+              replaceSite(
+                edge,
+                renderSite(effectiveManifest(fallback), fallback.profile),
+              ),
+            )
+            fallback.edgeSha256 = sha256(config)
+            await atomicWrite(
+              resolve(paths.edgeDirectory, 'fallback.json'),
+              config,
+              0o644,
+            )
+            await edgeCommand([
+              'validate',
+              '--config',
+              '/etc/caddy/fallback.json',
+            ])
+          }
+          if (!equivalentPublication(original, candidate)) return
+          const id = await appId()
+          if (!id)
+            throw new Error('Missing accepted app for equivalent publication')
+          const [actual] = JSON.parse(
+            await run('docker', ['inspect', id]),
+          ) as Array<{
+            Image: string
+            Mounts: { Source: string; Destination: string; RW: boolean }[]
+            Config: { Env: string[] }
+          }>
           if (
-            !(
-              available >=
-              fallback.profile.appMemoryMiB + fallback.profile.reserveMemoryMiB
+            !actual ||
+            (await imageConfigDigest(actual.Image, run, paths.root)) !==
+              original.release.imageId ||
+            !actual.Config.Env.includes('NUXT_PUBLICATION_ROOT=/publication') ||
+            !actual.Mounts.some(
+              ({ Source, Destination, RW }) =>
+                Source === environment(original).PUBLICATION_ROOT &&
+                Destination === '/publication' &&
+                !RW,
             )
           )
             throw new Error(
-              'Insufficient memory for isolated fallback verification',
+              'Accepted app image or publication mount differs from the saved record',
             )
-          const container = (
-            await run('docker', [
-              'run',
-              '-d',
+          await runProbe(id, original)
+        },
+        checkMemory: requireMemory,
+        startWindow() {
+          deadline = Date.now() + 120_000
+        },
+        async prepareFallback(fallback) {
+          deadline = Date.now() + 60_000
+          let cleanup = false
+          let failure: { error: unknown } | undefined
+          try {
+            options.signal?.throwIfAborted()
+            const id = await mutate('docker', [
+              'create',
+              '--name',
+              probeName,
+              '--label',
+              'net.nurevolution.deployment-probe=' + record.sourceCommit,
               '--network',
               'none',
               '--read-only',
@@ -479,79 +764,92 @@ export async function deployOnHost(
                 String(fallback.profile.virtualPlayback ?? false),
               expectedImages(fallback.release).app,
             ])
-          ).trim()
-          if (!container)
-            throw new Error('Missing fallback verification container')
-          try {
-            await waitReady(
-              () =>
-                run('docker', [
-                  'exec',
-                  container,
-                  'node',
-                  '-e',
-                  "fetch('http://127.0.0.1:3000/api/health').then(r=>{if(!r.ok)process.exit(1)})",
-                ]).then(() => {}),
-              fallback.profile.readinessSeconds,
-            )
-            await run('docker', [
-              'exec',
-              container,
-              'node',
-              '--input-type=module',
-              '-e',
-              publicationProbe(fallback),
-            ])
-          } finally {
-            await run('docker', ['rm', '-f', container])
+            cleanup = true
+            if (!id)
+              throw new Error('Missing fallback verification container ID')
+            options.signal?.throwIfAborted()
+            await mutate('docker', ['start', probeName])
+            await waitForApp(probeName, fallback)
+            await runProbe(probeName, fallback)
+          } catch (error) {
+            if (error instanceof RecoveryRequired) throw error
+            failure = { error }
           }
-          fallback.edgeSha256 = sha256(
-            serialize(
-              replaceSite(
-                edge,
-                renderSite(effectiveManifest(fallback), fallback.profile),
-              ),
-            ),
-          )
+          try {
+            deadline = Date.now() + 10_000
+            if (cleanup) await mutate('docker', ['rm', '-f', probeName])
+            const remainingProbe = await bounded('docker', [
+              'ps',
+              '-aq',
+              '--filter',
+              'name=^/' + probeName + '$',
+            ])
+            if (remainingProbe)
+              throw new Error('Fallback verification container still exists')
+          } catch (cause) {
+            throw new RecoveryRequired(
+              'Cannot confirm fallback probe cleanup: ' + probeName,
+              { cause },
+            )
+          } finally {
+            deadline = undefined
+          }
+          if (failure) throw failure.error
         },
         async stop() {
-          await compose(candidate, ['stop', 'app'], candidateComposePath)
-          await compose(candidate, ['rm', '-f', 'app'], candidateComposePath)
+          if (!previous && !(await appId())) return
+          try {
+            await composeMutation(
+              candidate,
+              ['stop', 'app'],
+              candidateComposePath,
+            )
+            await composeMutation(
+              candidate,
+              ['rm', '-f', 'app'],
+              candidateComposePath,
+            )
+            if (await appId()) throw new Error('App still running')
+          } catch (cause) {
+            throw new RecoveryRequired(
+              'Cannot confirm owned app has stopped: ' + project,
+              { cause },
+            )
+          }
         },
         async start(r) {
-          await atomicWrite(composePath, r.configuration.compose)
-          await compose(r, ['up', '-d', '--no-deps', '--pull', 'never', 'app'])
+          try {
+            await atomicWrite(composePath, r.configuration.compose)
+          } catch (cause) {
+            throw new RecoveryRequired(
+              'Cannot confirm durable app configuration',
+              { cause },
+            )
+          }
+          await composeMutation(r, [
+            'up',
+            '-d',
+            '--no-deps',
+            '--pull',
+            'never',
+            'app',
+          ])
         },
         async ready(r) {
           const id = await appId()
           if (!id) throw new Error('Missing app container')
-          await waitReady(async () => {
-            await run('docker', [
-              'exec',
-              id,
-              'node',
-              '-e',
-              `const r=await fetch('http://127.0.0.1:3000/api/health',{signal:AbortSignal.timeout(4000)});const b=await r.json();if(!r.ok||b.release!==${JSON.stringify(r.release.sourceCommit)})process.exit(1)`,
-            ])
-          }, r.profile.readinessSeconds)
-          if (r.configuration.publication)
-            await run('docker', [
-              'exec',
-              id,
-              'node',
-              '--input-type=module',
-              '-e',
-              publicationProbe(r),
-            ])
+          await waitForApp(id, r)
+          if (r.configuration.publication) await runProbe(id, r)
         },
-        async activate() {
-          await activate(serialize(rendered))
+        async activate(beforeStart) {
+          await activate(serialize(rendered), beforeStart)
+          if (beforeStart) await probeRoutes(candidate)
         },
         async accept(r) {
           if (r.profile.virtualPlayback)
             await checkVirtualPlayback(
               { web: r.profile.webOrigin, media: r.profile.mediaOrigin },
-              request,
+              timedRequest,
             )
           for (const path of [
             '/api/health',
@@ -559,7 +857,7 @@ export async function deployOnHost(
             '/api/episodes',
             '/feed/podcast',
           ]) {
-            const response = await request(r.profile.webOrigin + path, {
+            const response = await timedRequest(r.profile.webOrigin + path, {
               signal: AbortSignal.timeout(10_000),
               redirect: 'error',
               cache: 'no-store',
@@ -570,6 +868,33 @@ export async function deployOnHost(
               const body = (await response.json()) as { release?: string }
               if (body.release !== r.release.sourceCommit)
                 throw new Error('HTTPS release identity mismatch')
+            } else if (
+              path === '/feed/podcast' &&
+              r.configuration.publication
+            ) {
+              const feed = await assertPublicationFeed(
+                environment(r).PUBLICATION_ROOT,
+                r,
+                await response.text(),
+              )
+              const original = previous?.configuration.publication
+                ? await publicationArchive(
+                    environment(previous).PUBLICATION_ROOT,
+                    previous,
+                  )
+                : undefined
+              for (const episode of previous ? feed.episodes : []) {
+                const accepted = original?.episodes.find(
+                  (item) => item.guid === episode.guid,
+                )
+                if (accepted?.rss.artworkUrl !== episode.rss.artworkUrl)
+                  await checkResource(episode.rss.artworkUrl, r)
+                if (
+                  episode.rss.chaptersUrl &&
+                  accepted?.rss.chaptersUrl !== episode.rss.chaptersUrl
+                )
+                  await checkResource(episode.rss.chaptersUrl, r)
+              }
             } else await response.arrayBuffer()
           }
           const acceptedManifest = effectiveManifest(r)
@@ -583,14 +908,15 @@ export async function deployOnHost(
             throw new Error(
               'No public audio available for deployment acceptance',
             )
+          const audios = [...new Set([audio, ...addedAudio(r)])]
           const slugs = new Set(
-            audio.downloads.map((download) => download.slug),
+            audios.flatMap((entry) => entry.downloads.map(({ slug }) => slug)),
           )
           await checkMediaHttp(
             {
               ...acceptedManifest,
               assets: [
-                audio,
+                ...audios,
                 ...acceptedManifest.assets
                   .filter(
                     (entry) => entry.public && entry.asset.kind === 'artwork',
@@ -603,12 +929,12 @@ export async function deployOnHost(
             },
             { web: r.profile.webOrigin, media: r.profile.mediaOrigin },
             false,
-            request,
+            timedRequest,
           )
         },
         async restoreEdge(r) {
           await activate(
-            r?.publication
+            r && r !== previous
               ? serialize(
                   replaceSite(
                     edge,
@@ -616,10 +942,15 @@ export async function deployOnHost(
                   ),
                 )
               : edgeBytes,
+            !!r && r !== previous,
           )
+          if (r && r !== previous) await probeRoutes(r)
         },
       }
-      return deployRelease(state, candidate, previous, driver)
+      return deployRelease(state, candidate, previous, driver, {
+        signal: options.signal,
+        recovery: { project, probeName, originalEdge: edge },
+      })
     }),
   )
 }

@@ -59,6 +59,7 @@ export async function deliveryFixture(directory: string, commit: string) {
   await writeFile(resolve(directory, 'uploads/cover.png'), png)
   await writeFile(resolve(directory, 'private.json'), 'must never be public')
   return {
+    catalog,
     manifest: createManifest(catalog, commit, '2026-09-09T00:00:00.000Z'),
     names,
     mp3,

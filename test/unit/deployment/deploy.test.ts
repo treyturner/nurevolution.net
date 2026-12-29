@@ -89,7 +89,7 @@ it('preflights before interruption, persists release state, and restores a faile
   await expect(
     deployRelease(f.directory, record, record, f.driver),
   ).rejects.toThrow('restored')
-  expect(f.calls.slice(-4)).toEqual(['start', 'ready', 'restoreEdge', 'accept'])
+  expect(f.calls.slice(-4)).toEqual(['restoreEdge', 'start', 'ready', 'accept'])
   expect(
     JSON.parse(
       await fs.readFile(resolve(f.directory, 'last-attempt.json'), 'utf8'),

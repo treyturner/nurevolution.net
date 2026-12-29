@@ -19,6 +19,8 @@ import {
 import profile from '../../../deploy/profile.example.json'
 import edge from '../../../deploy/caddy/initial.example.json'
 import * as playbackAudit from '../../../tools/deploy/check-playback'
+import { serializePodcastRss } from '../../../server/rss/serialize.ts'
+import { publicationArchive } from '../../../tools/deploy/publication.ts'
 import { prepareBundle } from '../../../tools/deploy/build.ts'
 import type { DeploymentRecord } from '../../../tools/deploy/release.ts'
 
@@ -75,15 +77,50 @@ async function fixture(publication = false) {
           : 'other',
     ),
   )
-  const run = vi.fn<Execute>(async (command, args) => {
+  let running = false
+  let activeRoot = snapshot
+  let probeRoot = snapshot
+  let activeCommit = record.release.sourceCommit
+  let originalCommit = activeCommit
+  let originalDigest = record.release.imageDigest
+  const feed = async (source: string) =>
+    serializePodcastRss(await publicationArchive(source, record))
+  const run = vi.fn<Execute>(async (command, args, env) => {
     const output = archive(command, args)
     if (output !== undefined) return output
-    if (args[0] === 'create') return 'extract-container'
+    if (args[0] === 'create') {
+      const mount = args.find((value) =>
+        value.endsWith(',dst=/publication,readonly'),
+      )
+      if (mount)
+        probeRoot = mount.slice(
+          'type=bind,src='.length,
+          -',dst=/publication,readonly'.length,
+        )
+      return 'extract-container'
+    }
     if (args[0] === 'cp') {
       await fs.cp(snapshot, args[2]!, { recursive: true })
       return ''
     }
-    if (args[0] === 'run' && args[1] === '-d') return 'probe-container'
+    if (args[0] === 'exec' && args.includes('--input-type=module'))
+      return feed(args[1]?.includes('-probe-') ? probeRoot : activeRoot)
+    if (args[0] === 'exec' && args.includes('wget'))
+      return JSON.stringify(
+        JSON.parse(
+          await fs.readFile(resolve(edgeDirectory, 'caddy.json'), 'utf8'),
+        ).apps.http.servers.https.routes,
+      )
+    if (args[0] === 'inspect' && args[1] === 'app-container')
+      return JSON.stringify([
+        {
+          Image: 'ghcr.io/old',
+          Config: { Env: ['NUXT_PUBLICATION_ROOT=/publication'] },
+          Mounts: [
+            { Source: activeRoot, Destination: '/publication', RW: false },
+          ],
+        },
+      ])
     if (args[0] === 'inspect') return record.release.caddyImageId
     if (args[0] === 'image')
       return JSON.stringify([
@@ -99,7 +136,17 @@ async function fixture(publication = false) {
           },
         },
       ])
-    if (args.includes('ps')) return 'app-container'
+    if (args[0] === 'compose') {
+      if (args.includes('ps')) return running ? 'app-container' : ''
+      if (args.includes('stop')) running = false
+      if (args.includes('up')) {
+        running = true
+        activeRoot = env!.PUBLICATION_ROOT!
+        activeCommit = env!.APP_IMAGE!.endsWith(originalDigest)
+          ? originalCommit
+          : record.release.sourceCommit
+      }
+    }
     if (args[0] === 'stats') return '128MiB / 384MiB'
     return ''
   })
@@ -154,8 +201,10 @@ async function fixture(publication = false) {
     }
     return new Response(
       url.pathname === '/api/health'
-        ? JSON.stringify({ release: record.release.sourceCommit })
-        : 'ok',
+        ? JSON.stringify({ release: activeCommit })
+        : url.pathname === '/feed/podcast' && publication
+          ? await feed(activeRoot)
+          : 'ok',
     )
   }
   const request = vi.fn<typeof fetch>(async (input, init) =>
@@ -166,42 +215,90 @@ async function fixture(publication = false) {
     ),
   )
   const paths = { root, edgeDirectory, edgeContainer: 'shared-edge' }
-  return { root, paths, bundle, run, request, respond, record }
+  const changePublication = async () => {
+    originalCommit = record.release.sourceCommit
+    originalDigest = record.release.imageDigest
+    const show = resolve(snapshot, 'content/show.json')
+    const raw = JSON.parse(await fs.readFile(show, 'utf8'))
+    raw.title += ' fixture'
+    await fs.writeFile(show, serialize(raw))
+    record.configuration.publication!.files.find(
+      (entry) => entry.path === 'content/show.json',
+    )!.sha256 = sha256(await fs.readFile(show))
+    record.release.sourceCommit =
+      record.configuration.sourceCommit =
+      record.manifest.sourceCommit =
+        'b'.repeat(40)
+    record.release.imageDigest = 'sha256:' + '9'.repeat(64)
+    record.release.configurationSha256 = sha256(serialize(record.configuration))
+    record.release.mediaManifestSha256 = sha256(serialize(record.manifest))
+    for (const key of ['release', 'configuration', 'manifest'] as const)
+      await fs.writeFile(resolve(bundle, key + '.json'), serialize(record[key]))
+  }
+  return {
+    root,
+    paths,
+    bundle,
+    run,
+    request,
+    respond,
+    record,
+    changePublication,
+  }
 }
 
-it('extracts and verifies an image-bound snapshot, reuses it, and probes the reconciled fallback before stopping the app', async () => {
+it('verifies equivalent publication inside the accepted app before stopping it', async () => {
   const f = await fixture(true)
   await deployOnHost(f.bundle, f.paths, f.run, f.request)
-  const root = resolve(f.root, 'publications', f.record.release.sourceCommit)
-  expect(
-    await fs.readFile(resolve(root, 'content/show.json'), 'utf8'),
-  ).toContain('nurevolution')
   f.run.mockClear()
   await deployOnHost(f.bundle, f.paths, f.run, f.request)
-  expect(f.run.mock.calls.some(([, a]) => a[0] === 'cp')).toBe(false)
+  expect(
+    f.run.mock.calls.some(([, a]) => a[0] === 'cp' || a[0] === 'create'),
+  ).toBe(false)
   const probe = f.run.mock.calls.findIndex(
-    ([, a]) => a[0] === 'run' && a.includes('--network') && a.includes('none'),
+    ([, a]) => a[0] === 'exec' && a.includes('--input-type=module'),
   )
   const stop = f.run.mock.calls.findIndex(([, a]) => a.includes('stop'))
   expect(probe).toBeGreaterThanOrEqual(0)
   expect(probe).toBeLessThan(stop)
-  expect(
-    f.run.mock.calls.filter(
-      ([, a]) => a[0] === 'exec' && a.includes('--input-type=module'),
-    ),
-  ).toHaveLength(2)
-  expect(
-    f.run.mock.calls.some(
-      ([, a]) => a[0] === 'rm' && a.includes('probe-container'),
-    ),
-  ).toBe(true)
   const saved = JSON.parse(
     await fs.readFile(
       resolve(f.root, 'state/production/previous.json'),
       'utf8',
     ),
   )
-  expect(saved.publication.release).toEqual(f.record.release)
+  expect(saved.release).toEqual(f.record.release)
+  expect(saved.publication).toBeUndefined()
+})
+
+it('checks actual memory around a sequential changed-publication swap', async () => {
+  const f = await fixture(true)
+  await fs.writeFile(
+    resolve(f.root, 'profile.json'),
+    serialize({ ...profile, appMemoryMiB: 256, reserveMemoryMiB: 192 }),
+  )
+  await deployOnHost(f.bundle, f.paths, f.run, f.request)
+  await f.changePublication()
+  f.run.mockClear()
+  const memory = vi.fn(async () => 448).mockResolvedValueOnce(411)
+  await deployOnHost(f.bundle, f.paths, f.run, f.request, undefined, {
+    availableMemoryMiB: memory,
+  })
+  const commands = f.run.mock.calls.map(([, args]) => args)
+  const find = (predicate: (args: string[]) => boolean) =>
+    commands.findIndex(predicate)
+  const stop = find((a) => a.includes('stop'))
+  const probe = find((a) => a[0] === 'start' && a[1]!.includes('-probe-'))
+  const remove = find(
+    (a) => a[0] === 'rm' && a[2]?.includes('-probe-') === true,
+  )
+  const loaded = find((a) => a.includes('wget'))
+  const candidate = find((a) => a.includes('up'))
+  expect(stop).toBeLessThan(probe)
+  expect(probe).toBeLessThan(remove)
+  expect(remove).toBeLessThan(loaded)
+  expect(loaded).toBeLessThan(candidate)
+  expect(memory).toHaveBeenCalledTimes(3)
 })
 
 it('rejects a tampered cached snapshot before stopping the app', async () => {
@@ -223,14 +320,15 @@ it('rejects a tampered cached snapshot before stopping the app', async () => {
   expect(f.run.mock.calls.some(([, a]) => a.includes('stop'))).toBe(false)
 })
 
-it('cleans an unsuccessful fallback probe without interrupting the public app', async () => {
+it('cleans an unsuccessful isolated probe and restarts the original app', async () => {
   const f = await fixture(true)
   await deployOnHost(f.bundle, f.paths, f.run, f.request)
+  await f.changePublication()
   const original = f.run.getMockImplementation()!
   f.run.mockClear().mockImplementation(async (command, args, ...rest) => {
     if (
       args[0] === 'exec' &&
-      args[1] === 'probe-container' &&
+      args[1]?.includes('-probe-') &&
       args.includes('--input-type=module')
     )
       throw new Error('Fallback content mismatch')
@@ -238,13 +336,18 @@ it('cleans an unsuccessful fallback probe without interrupting the public app', 
   })
   await expect(
     deployOnHost(f.bundle, f.paths, f.run, f.request),
-  ).rejects.toThrow('Fallback content mismatch')
-  expect(f.run.mock.calls.some(([, a]) => a.includes('stop'))).toBe(false)
+  ).rejects.toThrow('restored')
+  expect(f.run.mock.calls.some(([, a]) => a.includes('stop'))).toBe(true)
   expect(
     f.run.mock.calls.some(
-      ([, a]) => a[0] === 'rm' && a.includes('probe-container'),
+      ([, a]) => a[0] === 'rm' && a[2]?.includes('-probe-'),
     ),
   ).toBe(true)
+  const current = JSON.parse(
+    await fs.readFile(resolve(f.root, 'state/production/current.json'), 'utf8'),
+  )
+  expect(current.release.sourceCommit).not.toBe(f.record.release.sourceCommit)
+  expect(current.publication).toBeUndefined()
 })
 
 it('runs bounded commands and waits through transient readiness failures', async () => {
@@ -482,7 +585,7 @@ it('restores the prior edge/app when HTTPS acceptance or startup fails', async (
   const original = f.run.getMockImplementation()!
   let lookups = 0
   f.run.mockImplementation(async (cmd, args, env) => {
-    if (args.includes('ps') && ++lookups === 2) {
+    if (args.includes('ps') && ++lookups === 3) {
       return ''
     }
     return original(cmd, args, env)
@@ -819,4 +922,67 @@ it.each(['head', 'range', 'attachment', 'tls'])(
   },
   // Three real, fsync-backed transactions need headroom for CI disk latency.
   30_000,
+)
+
+it('retains both locks when the daemon may still create a timed-out probe', async () => {
+  const f = await fixture(true)
+  await deployOnHost(f.bundle, f.paths, f.run, f.request)
+  await f.changePublication()
+  const original = f.run.getMockImplementation()!
+  let stalled = false
+  f.run.mockClear().mockImplementation(async (command, args, ...rest) => {
+    if (args[0] === 'create' && args.includes('--label')) {
+      stalled = true
+      throw Object.assign(new Error('Docker create timed out'), {
+        killed: true,
+      })
+    }
+    return original(command, args, ...rest)
+  })
+  await expect(
+    deployOnHost(f.bundle, f.paths, f.run, f.request),
+  ).rejects.toThrow('Docker operation may still be in flight')
+  expect(stalled).toBe(true)
+  expect(f.run.mock.calls.some(([, args]) => args.includes('up'))).toBe(false)
+  const journal = resolve(f.root, 'state/production/pending.json')
+  expect(JSON.parse(await fs.readFile(journal, 'utf8')).phase).toBe('prepared')
+  await fs.access(resolve(f.root, 'state/deploy.lock'))
+  await fs.access(resolve(f.paths.edgeDirectory, 'deploy.lock'))
+  f.run.mockClear()
+  await expect(
+    deployOnHost(f.bundle, f.paths, f.run, f.request),
+  ).rejects.toThrow('lock unavailable')
+  expect(f.run).not.toHaveBeenCalled()
+})
+
+it.each([447, Number.NaN])(
+  'restores a smaller app when candidate start memory is %s',
+  async (available) => {
+    const f = await fixture()
+    await fs.writeFile(
+      resolve(f.root, 'profile.json'),
+      serialize({ ...profile, appMemoryMiB: 128, reserveMemoryMiB: 192 }),
+    )
+    await deployOnHost(f.bundle, f.paths, f.run, f.request)
+    await fs.writeFile(
+      resolve(f.root, 'profile.json'),
+      serialize({ ...profile, appMemoryMiB: 256, reserveMemoryMiB: 192 }),
+    )
+    const memory = vi
+      .fn(async () => 400)
+      .mockResolvedValueOnce(430)
+      .mockResolvedValueOnce(available)
+    f.run.mockClear()
+    await expect(
+      deployOnHost(f.bundle, f.paths, f.run, f.request, undefined, {
+        availableMemoryMiB: memory,
+      }),
+    ).rejects.toThrow('restored')
+    expect(
+      f.run.mock.calls
+        .filter(([, args]) => args.includes('up'))
+        .map(([, , env]) => env?.APP_MEMORY_MIB),
+    ).toEqual(['128'])
+    expect(memory).toHaveBeenCalledTimes(3)
+  },
 )
