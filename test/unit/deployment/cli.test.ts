@@ -9,6 +9,15 @@ import profile from '../../../deploy/profile.example.json'
 
 const calls = vi.hoisted(() => ({
   deploy: vi.fn(async () => ({})),
+  offline: vi.fn<
+    (
+      paths: object,
+      bundle: string,
+      run: undefined,
+      request: undefined,
+      signal: AbortSignal,
+    ) => Promise<object>
+  >(async () => ({})),
   backup: vi.fn(async () => ({})),
   publish: vi.fn(async () => ({})),
   stage: vi.fn(async () => ({})),
@@ -28,6 +37,7 @@ const calls = vi.hoisted(() => ({
 }))
 vi.mock('../../../tools/deploy/host.ts', () => ({
   deployOnHost: calls.deploy,
+  rollbackOffline: calls.offline,
   execute: calls.execute,
 }))
 vi.mock('../../../tools/deploy/backup.ts', () => ({ backup: calls.backup }))
@@ -119,4 +129,41 @@ it('requires explicit valid commands/options and routes each operation to its ch
     ['verify-release', '--bundle', dir, '--run', '456'],
   ])
     await expect(deploymentCli(args, print)).rejects.toThrow()
+})
+
+it('passes exactly the retained tool path and aborts offline rollback on launcher interruption', async () => {
+  const args = [
+    'rollback-offline',
+    '--tool-bundle',
+    '/retained/current',
+    '--root',
+    '/site',
+    '--edge-directory',
+    '/edge',
+    '--edge-container',
+    'caddy',
+  ]
+  const before = process.listenerCount('SIGTERM')
+  calls.offline.mockImplementationOnce(
+    async (paths, bundle, _run, _request, signal) => {
+      expect(paths).toEqual({
+        root: '/site',
+        edgeDirectory: '/edge',
+        edgeContainer: 'caddy',
+      })
+      expect(bundle).toBe('/retained/current')
+      expect(process.listenerCount('SIGTERM')).toBe(before + 1)
+      process.emit('SIGTERM', 'SIGTERM')
+      signal.throwIfAborted()
+      throw new Error('Expected launcher cancellation')
+    },
+  )
+  await expect(deploymentCli(args)).rejects.toThrow(
+    'Deployment interrupted by SIGTERM',
+  )
+  expect(process.listenerCount('SIGTERM')).toBe(before)
+  const print = vi.fn()
+  await expect(deploymentCli(args, print)).resolves.toBe(0)
+  expect(print).toHaveBeenCalledWith('{}\n')
+  expect(process.listenerCount('SIGTERM')).toBe(before)
 })

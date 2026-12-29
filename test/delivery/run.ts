@@ -897,3 +897,5 @@ try {
   for (const image of [appImage, caddyImage, fixtureImage])
     await docker(['image', 'rm', image]).catch(() => {})
 }
+
+console.log(await execute(process.execPath, ['test/delivery/sequential.ts']))

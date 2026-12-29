@@ -1,4 +1,6 @@
 import * as fs from 'node:fs/promises'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -173,5 +175,100 @@ it('reports a journal-removal flush failure instead of returning deployment succ
   } finally {
     gate.release()
   }
-  expect(String(await operation)).toContain('directory flush failure')
+  expect(String(await operation)).toContain(
+    'Cannot confirm deployment outcome records or journal removal',
+  )
+})
+
+it.each(['prepared', 'accepted'])(
+  'retains the lock when the %s journal was renamed without a directory flush',
+  async (phase) => {
+    const { directory, driver } = await fixture()
+    const lock = resolve(directory, 'site.lock')
+    const journal = resolve(directory, 'pending.json')
+    vi.mocked(fs.open).mockImplementation(async (path, flags, mode) => {
+      const handle = await open(path, flags, mode)
+      if (path === directory && flags === 'r') {
+        const sync = handle.sync.bind(handle)
+        vi.spyOn(handle, 'sync').mockImplementation(async () => {
+          const bytes = await fs.readFile(journal, 'utf8').catch(() => '{}')
+          if (JSON.parse(bytes).phase === phase)
+            throw new Error('directory flush failure after rename')
+          await sync()
+        })
+      }
+      return handle
+    })
+    const prior = releaseFixture()
+    const candidate = structuredClone(prior)
+    candidate.release.imageDigest = 'sha256:' + '9'.repeat(64)
+    await expect(
+      withLock(lock, () => deployRelease(directory, candidate, prior, driver)),
+    ).rejects.toThrow(phase)
+    await fs.access(lock)
+    expect(JSON.parse(await fs.readFile(journal, 'utf8')).phase).toBe(phase)
+    expect(driver.start).toHaveBeenCalledTimes(phase === 'prepared' ? 0 : 1)
+    expect(driver.restoreEdge).not.toHaveBeenCalled()
+    await expect(
+      fs.access(resolve(directory, 'current.json')),
+    ).rejects.toThrow()
+  },
+)
+
+it('leaves original-release intent and the durable lock after an actual worker SIGKILL', async () => {
+  const { directory } = await fixture()
+  const lock = resolve(directory, 'site.lock')
+  const prior = releaseFixture()
+  const candidate = structuredClone(prior)
+  candidate.release.imageDigest = 'sha256:' + '9'.repeat(64)
+  const child = spawn(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `
+      const [module, dir, lock, candidate, prior] = process.argv.slice(1);
+      const {withLock, deployRelease} = await import(module);
+      await withLock(lock, () => deployRelease(dir, JSON.parse(candidate), JSON.parse(prior), {
+        preflight: async () => {},
+        prepare: async () => {},
+        stop: async () => {
+          console.log('stop boundary');
+          await new Promise(resolve => setTimeout(resolve, 60_000));
+        },
+      }));
+    `,
+      new URL('../../../tools/deploy/deploy.ts', import.meta.url).href,
+      directory,
+      lock,
+      JSON.stringify(candidate),
+      JSON.stringify(prior),
+    ],
+    { stdio: ['ignore', 'pipe', 'pipe'] },
+  )
+  const closed = once(child, 'close')
+  try {
+    const first = await Promise.race([
+      once(child.stdout!, 'data').then(([data]) => String(data)),
+      closed.then(() => 'worker exited before the stop boundary'),
+    ])
+    expect(first).toContain('stop boundary')
+    expect(child.kill('SIGKILL')).toBe(true)
+    expect(await closed).toEqual([null, 'SIGKILL'])
+    const pending = JSON.parse(
+      await fs.readFile(resolve(directory, 'pending.json'), 'utf8'),
+    )
+    expect(pending).toMatchObject({
+      phase: 'prepared',
+      original: prior,
+      candidate,
+    })
+    await expect(withLock(lock, async () => true)).rejects.toThrow(
+      'lock unavailable',
+    )
+  } finally {
+    if (child.exitCode === null && child.signalCode === null)
+      child.kill('SIGKILL')
+    await closed
+  }
 })

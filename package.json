@@ -35,11 +35,11 @@
     "generate:episode-artwork": "node tools/content/episode-artwork.ts --write"
   },
   "dependencies": {
-    "core-js": "3.51.0",
+    "core-js": "3.52.0",
     "nuxt": "4.7.1",
     "sanitize-html": "2.19.0",
     "vue": "3.5.48",
-    "vue-router": "5.7.5",
+    "vue-router": "5.7.7",
     "zod": "4.6.7"
   },
   "devDependencies": {
@@ -58,6 +58,6 @@
     "sharp": "0.35.6",
     "typescript": "6.0.3",
     "vitest": "4.1.11",
-    "vue-tsc": "3.4.3"
+    "vue-tsc": "3.4.4"
   }
 }
