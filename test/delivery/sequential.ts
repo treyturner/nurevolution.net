@@ -60,6 +60,8 @@ let sawNewFeed = false
 let deniedNewEnclosure = false
 let failCandidate = false
 let active = ''
+let rejectReload = false
+let acknowledgedRejection = false
 
 async function fetchLocal(
   input: Parameters<typeof fetch>[0],
@@ -124,6 +126,37 @@ const executeFixture: Execute = async (command, args, env, timeout, trim) => {
     tags.get(value) ?? (value === 'nurevolution-production' ? id : value)
   if (command !== 'docker') return execute(command, args, env, timeout, trim)
   if (args[0] === 'pull' && tags.has(args[1]!)) return ''
+  if (
+    rejectReload &&
+    args[0] === 'exec' &&
+    args[2] === 'caddy' &&
+    args[3] === 'reload'
+  ) {
+    rejectReload = false
+    const pending = JSON.parse(
+      await fs.readFile(resolve(root, 'state/production/pending.json'), 'utf8'),
+    )
+    assert.equal(pending.phase, 'publication-authorized')
+    try {
+      await execute(
+        command,
+        [...args.slice(0, -1), '/etc/caddy/rejected.json'],
+        env,
+        timeout,
+        trim,
+      )
+      assert.fail('Invalid Caddy fixture reload unexpectedly succeeded')
+    } catch (error) {
+      const response = error as { code?: number; stderr?: string }
+      assert.equal(response.code, 1)
+      assert.match(
+        response.stderr ?? '',
+        /caddy responded with error: HTTP 400:.*unknown module/,
+      )
+      acknowledgedRejection = true
+      throw error
+    }
+  }
   const result = await execute(
     command,
     args.map(map),
@@ -539,7 +572,7 @@ try {
   failCandidate = false
   assert.equal(sawNewFeed, true)
   assert.equal(deniedNewEnclosure, true)
-  const saved = JSON.parse(
+  let saved = JSON.parse(
     await fs.readFile(resolve(root, 'state/production/current.json'), 'utf8'),
   ) as DeploymentRecord
   assert.equal(saved.release.sourceCommit, after.release.sourceCommit)
@@ -572,6 +605,58 @@ try {
     !(await docker(['ps', '-a', '--format', '{{.Names}}'])).includes(
       'nurevolution-production-probe-' + newest.release.sourceCommit,
     ),
+  )
+  const rejectedSource = structuredClone(source)
+  rejectedSource.catalog.show.title += ' reload rejection fixture'
+  const rejected = await makeRelease('rejected', 3, rejectedSource, caddy)
+  await fs.writeFile(
+    resolve(edgeDirectory, 'rejected.json'),
+    serialize({
+      apps: {
+        http: {
+          servers: {
+            fixture: {
+              listen: [':8181'],
+              routes: [{ handle: [{ handler: 'tt58_fixture_unknown' }] }],
+            },
+          },
+        },
+      },
+    }),
+    { mode: 0o644 },
+  )
+  rejectReload = true
+  await observe('acknowledged Caddy rejection and recovery', async () => {
+    await assert.rejects(
+      deployOnHost(rejected.bundle, paths, executeFixture, acceptRequest),
+      /restored/,
+    )
+  })
+  assert.equal(acknowledgedRejection, true)
+  saved = JSON.parse(
+    await fs.readFile(resolve(root, 'state/production/current.json'), 'utf8'),
+  ) as DeploymentRecord
+  assert.equal(saved.release.sourceCommit, after.release.sourceCommit)
+  assert.equal(
+    saved.publication?.release.sourceCommit,
+    rejected.release.sourceCommit,
+  )
+  await assertPublicationFeed(
+    resolve(root, 'publications', rejected.release.sourceCommit),
+    saved,
+    await (await fetchLocal(profile.webOrigin + '/feed/podcast')).text(),
+  )
+  await assert.rejects(
+    fs.access(resolve(root, 'state/production/pending.json')),
+  )
+  await assert.rejects(fs.access(resolve(root, 'state/deploy.lock')))
+  await assert.rejects(fs.access(resolve(edgeDirectory, 'deploy.lock')))
+  assert.equal(await ownedApps(), 1)
+  assert.deepEqual(
+    traces.filter(
+      (sample) => !sample.media || !sample.sentinel || sample.apps > 1,
+    ),
+    [],
   )
   // Run the operator wrapper end to end. Its subprocess uses the production
   // rollback entry point with this fixture's local image mapping and TLS client.
@@ -699,11 +784,11 @@ raise SystemExit(run_path('deploy/rollback-offline.py')['rollback'](Path(root), 
     assert.equal(restored.release.sourceCommit, before.release.sourceCommit)
     assert.equal(
       restored.publication?.release.sourceCommit,
-      newest.release.sourceCommit,
+      rejected.release.sourceCommit,
     )
     const replayed = await fetchLocal(profile.webOrigin + '/feed/podcast')
     await assertPublicationFeed(
-      resolve(root, 'publications', newest.release.sourceCommit),
+      resolve(root, 'publications', rejected.release.sourceCommit),
       restored,
       await replayed.text(),
     )
@@ -736,6 +821,7 @@ raise SystemExit(run_path('deploy/rollback-offline.py')['rollback'](Path(root), 
         observedNewFeedBeforeFailure: sawNewFeed,
         rejectedMissingNewEnclosure: deniedNewEnclosure,
         verifiedOfflineRollback: true,
+        acknowledgedCaddyRejectionRecovered: acknowledgedRejection,
         originalPreTT58Tool: !!oldToolFile,
         retainedToolSha256: sha256(oldTool),
         maxRunningApps: Math.max(...traces.map((sample) => sample.apps)),

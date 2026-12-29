@@ -1163,3 +1163,84 @@ it('checks changed enclosure bytes before app startup and during public acceptan
   await deployOnHost(f.bundle, f.paths, f.run, f.request)
   expect(startupStates).toEqual([false, true])
 })
+
+it.each([
+  {
+    description: 'acknowledged Caddy rejection',
+    stderr:
+      'Error: sending configuration to instance: caddy responded with error: HTTP 400: {"error":"loading config: unknown handler"}',
+    killed: false,
+    handled: true,
+  },
+  {
+    description: 'Caddy response timeout',
+    stderr:
+      'Error: sending configuration to instance: context deadline exceeded',
+    killed: false,
+    handled: false,
+  },
+  {
+    description: 'killed client with a partial rejection transcript',
+    stderr:
+      'Error: sending configuration to instance: caddy responded with error: HTTP 400: {"error":"loading config: unknown handler"}',
+    killed: true,
+    handled: false,
+  },
+])(
+  'applies the correct recovery boundary for $description',
+  async ({ stderr, killed, handled }) => {
+    const f = await fixture(true)
+    await deployOnHost(f.bundle, f.paths, f.run, f.request)
+    const state = resolve(f.root, 'state/production')
+    const prior = JSON.parse(
+      await fs.readFile(resolve(state, 'current.json'), 'utf8'),
+    ) as DeploymentRecord
+    await f.changePublication()
+    const original = f.run.getMockImplementation()!
+    let injected = false
+    f.run.mockClear().mockImplementation(async (command, args, ...rest) => {
+      if (!injected && args[0] === 'exec' && args.includes('reload')) {
+        injected = true
+        throw Object.assign(new Error('Caddy reload exited 1'), {
+          code: 1,
+          signal: null,
+          killed,
+          stderr,
+        })
+      }
+      return original(command, args, ...rest)
+    })
+    const result = deployOnHost(f.bundle, f.paths, f.run, f.request)
+    await expect(result).rejects.toThrow(
+      handled ? 'restored' : 'Docker operation may still be in flight',
+    )
+    expect(injected).toBe(true)
+    const commands = f.run.mock.calls.map(([, args]) => args)
+    const start = commands.findIndex((args) => args.includes('up'))
+    const journal = resolve(state, 'pending.json')
+    if (handled) {
+      const restored = JSON.parse(
+        await fs.readFile(resolve(state, 'current.json'), 'utf8'),
+      ) as DeploymentRecord
+      expect(restored.release).toEqual(prior.release)
+      expect(restored.publication?.release).toEqual(f.record.release)
+      expect(start).toBeGreaterThan(
+        commands.findIndex((args) => args.includes('wget')),
+      )
+      await expect(fs.access(journal)).rejects.toThrow()
+      await expect(
+        fs.access(resolve(f.root, 'state/deploy.lock')),
+      ).rejects.toThrow()
+      await expect(
+        fs.access(resolve(f.paths.edgeDirectory, 'deploy.lock')),
+      ).rejects.toThrow()
+    } else {
+      expect(start).toBe(-1)
+      expect(JSON.parse(await fs.readFile(journal, 'utf8')).phase).toBe(
+        'publication-authorized',
+      )
+      await fs.access(resolve(f.root, 'state/deploy.lock'))
+      await fs.access(resolve(f.paths.edgeDirectory, 'deploy.lock'))
+    }
+  },
+)

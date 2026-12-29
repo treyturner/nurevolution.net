@@ -585,14 +585,42 @@ export async function deployOnHost(
             { cause },
           )
         }
-        await mutate('docker', [
-          'exec',
-          paths.edgeContainer,
-          'caddy',
-          'reload',
-          '--config',
-          '/etc/caddy/caddy.json',
-        ])
+        try {
+          await mutate('docker', [
+            'exec',
+            paths.edgeContainer,
+            'caddy',
+            'reload',
+            '--config',
+            '/etc/caddy/caddy.json',
+          ])
+        } catch (cause) {
+          if (cause instanceof RecoveryRequired) {
+            const response = cause.cause as
+              | {
+                  code?: number
+                  killed?: boolean
+                  signal?: string | null
+                  stderr?: string
+                }
+              | undefined
+            // This final CLI line reports a completed response from the Caddy
+            // admin endpoint. A Docker or HTTP transport failure proves no such thing.
+            if (
+              response?.code === 1 &&
+              !response.killed &&
+              !response.signal &&
+              typeof response.stderr === 'string' &&
+              /^Error: sending configuration to instance: caddy responded with error: HTTP 400: \{"error":"loading config: .+"\}$/.test(
+                response.stderr.trimEnd().split('\n').at(-1) ?? '',
+              )
+            )
+              throw new Error('Caddy rejected configuration reload', {
+                cause,
+              })
+          }
+          throw cause
+        }
         if (verify) await confirmRoutes(JSON.parse(bytes))
       }
       const driver: DeploymentDriver = {
