@@ -169,6 +169,29 @@ async function fixture(publication = false) {
   return { root, paths, bundle, run, request, respond, record }
 }
 
+async function markPreviousSnapshotDifferent(root: string) {
+  const path = resolve(root, 'state/production/current.json')
+  const previous = JSON.parse(
+    await fs.readFile(path, 'utf8'),
+  ) as DeploymentRecord
+  previous.configuration.publication!.files[0]!.sha256 = '0'.repeat(64)
+  previous.release.configurationSha256 = sha256(
+    serialize(previous.configuration),
+  )
+  await fs.writeFile(path, serialize(previous))
+}
+
+it('reuses the live fallback for an identical publication snapshot', async () => {
+  const f = await fixture(true)
+  await deployOnHost(f.bundle, f.paths, f.run, f.request)
+  f.run.mockClear()
+  await deployOnHost(f.bundle, f.paths, f.run, f.request)
+  expect(
+    f.run.mock.calls.some(([, a]) => a[0] === 'run' && a.includes('none')),
+  ).toBe(false)
+  expect(f.run.mock.calls.some(([, a]) => a.includes('stop'))).toBe(true)
+})
+
 it('extracts and verifies an image-bound snapshot, reuses it, and probes the reconciled fallback before stopping the app', async () => {
   const f = await fixture(true)
   await deployOnHost(f.bundle, f.paths, f.run, f.request)
@@ -176,6 +199,7 @@ it('extracts and verifies an image-bound snapshot, reuses it, and probes the rec
   expect(
     await fs.readFile(resolve(root, 'content/show.json'), 'utf8'),
   ).toContain('nurevolution')
+  await markPreviousSnapshotDifferent(f.root)
   f.run.mockClear()
   await deployOnHost(f.bundle, f.paths, f.run, f.request)
   expect(f.run.mock.calls.some(([, a]) => a[0] === 'cp')).toBe(false)
@@ -226,6 +250,7 @@ it('rejects a tampered cached snapshot before stopping the app', async () => {
 it('cleans an unsuccessful fallback probe without interrupting the public app', async () => {
   const f = await fixture(true)
   await deployOnHost(f.bundle, f.paths, f.run, f.request)
+  await markPreviousSnapshotDifferent(f.root)
   const original = f.run.getMockImplementation()!
   f.run.mockClear().mockImplementation(async (command, args, ...rest) => {
     if (

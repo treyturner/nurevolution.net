@@ -82,9 +82,23 @@ export function reconcileFallback(
     effectiveManifest(previous),
     effectiveManifest(candidate),
   )
+  const currentPublication = publicationRelease(previous)
+  const nextPublication = publicationRelease(candidate)
+  const currentSnapshot = currentPublication.configuration.publication
+  const nextSnapshot = nextPublication.configuration.publication
+  const samePublication =
+    currentSnapshot &&
+    nextSnapshot &&
+    serialize(currentSnapshot) === serialize(nextSnapshot) &&
+    serialize(currentPublication.manifest.assets) ===
+      serialize(nextPublication.manifest.assets) &&
+    serialize(currentPublication.manifest.episodes) ===
+      serialize(nextPublication.manifest.episodes)
   const fallback =
-    candidate.configuration.publication && previous.configuration.publication
-      ? { ...previous, publication: publicationRelease(candidate) }
+    candidate.configuration.publication &&
+    previous.configuration.publication &&
+    !samePublication
+      ? { ...previous, publication: nextPublication }
       : previous
   assertRollbackCompatible(
     effectiveManifest(candidate),
@@ -102,7 +116,12 @@ export async function deployRelease(
   const fallback = reconcileFallback(candidate, previous)
   await driver.preflight()
   await driver.prepare()
-  if (fallback?.publication) {
+  if (
+    fallback?.publication &&
+    (fallback !== previous ||
+      !candidate.configuration.publication ||
+      !previous?.configuration.publication)
+  ) {
     if (!driver.prepareFallback)
       throw new Error('Publication fallback must be verified before activation')
     await driver.prepareFallback(fallback)
