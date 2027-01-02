@@ -23,7 +23,7 @@ The bootstrap, promotion, offline rollback, and backup share `tooling/deploy.loc
 
 ## Host installation
 
-Follow the [Node runtime and bootstrap installation](node-runtime.md) to provision mise-managed Node 24 and install the protocol-3 entry point. The bootstrap never updates itself; an existing protocol-2 host must complete that operator migration before promoting a new release. The deployment workflow rejects the old protocol.
+Use the [canonical deployment guide](../DEPLOYMENT.md) to provision the pinned Node runtime and protocol-3 entry point. The bootstrap never updates itself. The deployment workflow rejects protocol 2.
 
 The runtime configuration is root-owned alongside the bootstrap. Promotion, backup, and rollback verify the configured executable/version before changing tooling; staging and cached-bundle inspection need only Python. The bootstrap executes Node directly, without shell activation, automatic installation, or a PATH fallback. The existing backup unit retains its systemd write restrictions and can execute both the previous helper and the new Node 24 bundle. Test an ordinary backup before merging/promoting, then again after promotion.
 

@@ -1,5 +1,7 @@
 # Private deployment access with Headscale
 
+The CI deployment instructions here are historical. The management tunnel remains available independently. See the [current deployment guide](../DEPLOYMENT.md).
+
 Status: **Production deployment, independent Headscale recovery, and post-reboot firewall/service persistence passed; updated 2026-09-18.** [Production deployment 34720835192](https://github.com/treyturner/nurevolution.net/actions/runs/34720835192) enrolled its temporary runner, authenticated the pinned SSH identity, and accepted the M6 release. Production is the only deployment environment. The droplet remains `100.64.0.1`, and public SSH ingress remains restricted to `136.49.253.125/32`. The owner's [encrypted Google Drive recovery](../milestones/evidence/M05-headscale-backup-live.json) preserved both server identities, the droplet node, and enrollment records. Its weekly User Script and the [foreground firewall boot call](../../deploy/headscale/README.md) are configured. The [September 18 post-reboot checks](../milestones/evidence/M06-unraid-reboot.json) verified healthy restart, the saved foreground firewall call, expected rules, and blocked connections with increasing DROP counters.
 
 ## Purpose and boundaries

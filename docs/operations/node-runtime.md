@@ -1,6 +1,6 @@
 # Node 24 with mise
 
-**Completed on 2026-09-17:** the application, CI, workspace, and separate host deployment/backup helper use Node 24.21.0; mise manages the project and host runtime. [Deployment 35277978662](https://github.com/treyturner/nurevolution.net/actions/runs/35277978662) and the successful post-deployment backup recorded in [reboot evidence](../milestones/evidence/M06-unraid-reboot.json) cover the migrated release. The steps below document the completed transition and reproducible recovery setup, not pending work on the current host. A PR merge verifies and publishes images; **Deploy verified release** remains manual.
+**Completed on 2026-09-17:** the application, CI, workspace, and separate host deployment/backup helper use Node 24.21.0; mise managed both runtimes during this migration. [Deployment 35277978662](https://github.com/treyturner/nurevolution.net/actions/runs/35277978662) and the successful post-deployment backup recorded in [reboot evidence](../milestones/evidence/M06-unraid-reboot.json) cover the migrated release. The steps below document the completed transition and reproducible recovery setup, not pending work on the current host. The steps below describe the original manual rollout. For current automatic promotion after a full trusted main publication and the manual fallback, see [release selection](../DEVELOPMENT.md#automatic-and-manual-promotion).
 
 ## Runtime contract
 
@@ -119,7 +119,7 @@ Both runtime checks must print the expected mise-managed executable; the backup 
 
 If installation or this backup fails, **do not merge or deploy**. Inspect the error. With no active backup/deployment, pause the timer and acquire `tooling/deploy.lock` as above, restore the saved `.before` bootstrap/wrapper/service and runtime configuration if one existed, then reload systemd and restore the timer state. On this first migration there is no previous runtime JSON; the restored protocol-2 bootstrap ignores the new file. Keep both Node installations and the saved files. A fresh host without a prior bootstrap needs its installation completed, not a protocol rollback.
 
-## 3. Merge, verify, then promote
+## 3. Original manual promotion
 
 After host preparation and the backup pass:
 
