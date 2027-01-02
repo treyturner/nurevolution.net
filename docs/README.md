@@ -2,19 +2,19 @@
 
 Start with [current status and follow-ups](STATUS.md). The [roadmap](../ROADMAP.md) defines milestone scope; dated plans and evidence describe what was known and tested at the time.
 
-| Guide                                                                                               | Purpose                                                                                             |
-| --------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| [Development](DEVELOPMENT.md)                                                                       | Runtime setup, local/remote preview, commands, tests, architecture, CI, and dependency maintenance. |
-| [Content](CONTENT.md)                                                                               | Archive inventory, episode authoring, precise timestamps, artwork, and identity preservation.       |
-| [Player](PLAYER.md)                                                                                 | Current listening, navigation, restoration, controls, and media behavior.                           |
-| [Feed validation](FEED-VALIDATION.md)                                                               | RSS verification and observed podcast-client behavior.                                              |
-| [Deployment](DEPLOYMENT.md)                                                                         | Verified releases, automatic production promotion, manual fallback, and host contracts.             |
-| [Monitoring and maintenance](operations/incidents.md)                                               | Uptime checks, incident handling, and recurring operational reviews.                                |
-| [Backup and restore](operations/backup-restore.md)                                                  | Application/media backups to MinIO and recovery procedures.                                         |
-| [Headscale](operations/headscale.md) and [its backups](operations/headscale-backup.md)              | Private deployment access and independent Google Drive recovery.                                    |
-| [Node runtime](operations/node-runtime.md) and [tooling bootstrap](operations/tooling-bootstrap.md) | Completed mise/Node 24 migration, reproducible host setup, and verified helper selection.           |
-| [Virtual playback](operations/virtual-playback.md)                                                  | Lossless VBR remuxing, audit, generation, and fallback rules.                                       |
-| [Rollback](operations/rollback.md), [TLS](operations/tls.md), and [media](operations/media.md)      | Operational recovery and serving contracts.                                                         |
+| Guide                                                                                               | Purpose                                                                                       |
+| --------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| [Development](DEVELOPMENT.md)                                                                       | Runtime setup, tests, CI, release identity, promotion, and publication recovery.              |
+| [Content](CONTENT.md)                                                                               | Archive inventory, episode authoring, precise timestamps, artwork, and identity preservation. |
+| [Player](PLAYER.md)                                                                                 | Current listening, navigation, restoration, controls, and media behavior.                     |
+| [Feed validation](FEED-VALIDATION.md)                                                               | RSS verification and observed podcast-client behavior.                                        |
+| [Deployment](DEPLOYMENT.md)                                                                         | Canonical Homelab guide for deployment and host recovery.                                     |
+| [Monitoring and maintenance](operations/incidents.md)                                               | Uptime checks, incident handling, and recurring operational reviews.                          |
+| [Backup and restore](operations/backup-restore.md)                                                  | Application/media backups to MinIO and recovery procedures.                                   |
+| [Headscale](operations/headscale.md) and [its backups](operations/headscale-backup.md)              | Historical deployment access and independent tunnel recovery.                                 |
+| [Node runtime](operations/node-runtime.md) and [tooling bootstrap](operations/tooling-bootstrap.md) | Historical Node 24 migration and verified helper selection.                                   |
+| [Virtual playback](operations/virtual-playback.md)                                                  | Lossless VBR remuxing, audit, generation, and fallback rules.                                 |
+| [Rollback](operations/rollback.md), [TLS](operations/tls.md), and [media](operations/media.md)      | Operational recovery and serving contracts.                                                   |
 
 ## Next milestone
 
