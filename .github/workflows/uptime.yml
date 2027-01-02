@@ -23,6 +23,7 @@ jobs:
       - name: Check production and notify incident changes
         env:
           GH_TOKEN: ${{ github.token }}
+          UPTIME_ORIGIN_IPV4: ${{ secrets.UPTIME_ORIGIN_IPV4 }}
           UPTIME_DISCORD_WEBHOOK: ${{ secrets.UPTIME_DISCORD_WEBHOOK }}
         run: python3 deploy/uptime.py
       - name: Preserve incident state even when a check fails

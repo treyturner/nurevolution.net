@@ -10,7 +10,17 @@ monitor = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(monitor)
 
 
+@patch.dict(monitor.os.environ, {'UPTIME_ORIGIN_IPV4': '192.0.2.10'})
 class UptimeTests(unittest.TestCase):
+    def test_origin_pin_is_required_and_used(self):
+        with patch.object(monitor, 'page'), patch.object(monitor, 'health'), \
+                patch.object(monitor, 'feed_and_audio'), patch.object(monitor, 'virtual_playback'), \
+                patch.object(monitor, 'certificate') as cert, patch.object(monitor.time, 'sleep'):
+            self.assertEqual(monitor.probe(), [])
+            cert.assert_any_call('nurevolution.net', '192.0.2.10')
+            del monitor.os.environ['UPTIME_ORIGIN_IPV4']
+            self.assertEqual(monitor.probe(), ['website origin certificate'])
+
     def test_certificate_policy_preserves_verification_sni_and_expiry_checks(self):
         host = 'nurevolution.net'
         connection = MagicMock()

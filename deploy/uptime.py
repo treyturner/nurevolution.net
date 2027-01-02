@@ -3,6 +3,7 @@
 import argparse
 from datetime import datetime, timezone
 import io
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -111,7 +112,9 @@ def probe():
         'application': health,
         'feed/audio': feed_and_audio,
         'virtual playback': virtual_playback,
-        'website origin certificate': lambda: certificate('nurevolution.net', '159.89.86.21'),
+        'website origin certificate': lambda: certificate(
+            'nurevolution.net', str(ipaddress.IPv4Address(os.environ['UPTIME_ORIGIN_IPV4']))
+        ),
         'audio certificate': lambda: certificate('podcast.nurevolution.net'),
         'Headscale certificate': lambda: certificate('headscale.treyturner.info'),
     }
